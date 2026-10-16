@@ -1,32 +1,41 @@
 ﻿@echo off
 chcp 65001 >nul
 setlocal
+
+rem ============================================================
+rem OPSTcontroller 唯一构建入口（对应更改 8：收敛构建配置）
+rem
+rem 用法: build.bat [输出目录]
+rem   输出目录缺省: %USERPROFILE%\Desktop\OPSTcontroller_Release
+rem   PyInstaller 产物落在: <输出目录>\dist_tp\OPSTcontroller\
+rem
+rem 说明:
+rem   - spec 必须传绝对路径，否则 PyInstaller 报 "Spec file not found"
+rem   - 本脚本只负责构建；发布组装 / 打 zip 由 release.py 完成
+rem ============================================================
+
 set "ROOT=%~dp0"
-set "OUTDIR=%USERPROFILE%\Desktop\OPSTcontroller_Release"
+set "OUTDIR=%~1"
+if "%OUTDIR%"=="" set "OUTDIR=%USERPROFILE%\Desktop\OPSTcontroller_Release"
+
+rem 切到脚本目录，保证 spec 内相对入口（extension_protector.py）可解析
+cd /d "%ROOT%"
+
 if not exist "%OUTDIR%" mkdir "%OUTDIR%"
-echo Building OPSTcontroller...
-.\.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean --distpath "%OUTDIR%" OPSTcontroller.spec
+
+echo [build] 脚本目录: %ROOT%
+echo [build] 输出目录: %OUTDIR%
+echo [build] 产物位置: %OUTDIR%\dist_tp\OPSTcontroller\
+echo.
+
+"%ROOT%.venv\Scripts\python.exe" -m PyInstaller --noconfirm --clean --distpath "%OUTDIR%\dist_tp" "%ROOT%OPSTcontroller.spec"
 if errorlevel 1 goto :fail
+
 echo.
-echo Assembling release package...
-if not exist "%OUTDIR%\runtime" mkdir "%OUTDIR%\runtime"
-copy /Y "..\Win32\NSudoLC.exe" "%OUTDIR%\runtime\" >nul
-copy /Y "..\Win32\NSudoLG.exe" "%OUTDIR%\runtime\" >nul
-copy /Y "..\Win32\NSudoAPI.dll" "%OUTDIR%\runtime\" >nul
-copy /Y "..\Win32\NSudoDM.dll" "%OUTDIR%\runtime\" >nul
-copy /Y "..\Win32\MoPlugin.dll" "%OUTDIR%\runtime\" >nul
-copy /Y "..\Win32\NSudo-LICENSE.md" "%OUTDIR%\runtime\NSudo-LICENSE.md" >nul
-if not exist "%OUTDIR%\userdata" mkdir "%OUTDIR%\userdata"
-if not exist "%OUTDIR%\userdata\baseline_history" mkdir "%OUTDIR%\userdata\baseline_history"
-copy /Y "..\README.md" "%OUTDIR%\README.md" >nul
-copy /Y "..\CHANGELOG.md" "%OUTDIR%\CHANGELOG.md" >nul
-copy /Y "LICENSE" "%OUTDIR%\LICENSE" >nul
-copy /Y "停止OPSTcontroller.bat" "%OUTDIR%\停止OPSTcontroller.bat" >nul
-echo.
-echo Build complete. Output in %OUTDIR%
-pause
+echo [build] 构建完成: %OUTDIR%\dist_tp\OPSTcontroller\
 exit /b 0
+
 :fail
-echo Build failed.
-pause
+echo.
+echo [build] 构建失败，请检查上方日志。
 exit /b 1

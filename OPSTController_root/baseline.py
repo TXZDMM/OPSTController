@@ -1,0 +1,1592 @@
+"""OPSTcontroller 基准与历史管理、扩展名快照、程序名识别库。"""
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+# （由 extension_protector.py 保守拆分而来；本模块为自动生成分层文件）
+import winreg
+import json
+import os
+import sys
+import time
+import threading
+import logging
+import ctypes
+import shutil
+import glob
+import tempfile
+import subprocess
+import collections
+import zipfile
+import posixpath
+import traceback
+import re
+import io
+import base64
+from ctypes import wintypes
+from tkinter import filedialog
+from datetime import datetime
+import tkinter as tk
+from tkinter import ttk, scrolledtext, messagebox
+from common import *
+from privilege import *
+
+_KNOWN_PROGID_MAP = [
+    # 网盘/下载
+    ("BaiduNetdisk", "百度网盘"),
+    ("Thunder", "迅雷"),
+    ("Xunlei", "迅雷"),
+    ("QQDownload", "QQ旋风"),
+    # 视频播放器
+    ("PotPlayer", "PotPlayer"),
+    ("WMP11", "Windows Media Player"),
+    ("QuickTime", "QuickTime"),
+    ("VLC", "VLC媒体播放器"),
+    ("mpc", "MPC-HC"),
+    ("KMPlayer", "KMPlayer"),
+    ("GOM", "GOM Player"),
+    ("QQPlayer", "QQ影音"),
+    ("StormPlayer", "暴风影音"),
+    ("Baofeng", "暴风影音"),
+    ("XLLiveUD", "迅雷看看"),
+    ("iQIYI", "爱奇艺"),
+    ("QQLive", "腾讯视频"),
+    ("Youku", "优酷"),
+    ("MuMu", "MuMu模拟器"),
+    # 音乐播放器
+    ("foobar", "foobar2000"),
+    ("AIMP", "AIMP"),
+    ("Winamp", "Winamp"),
+    ("iTunes", "iTunes"),
+    ("RealPlayer", "RealPlayer"),
+    ("QQMusic", "QQ音乐"),
+    ("NetEaseMusic", "网易云音乐"),
+    ("KuGou", "酷狗音乐"),
+    ("KuWo", "酷我音乐"),
+    # 文本/代码编辑器
+    ("Sublime", "Sublime Text"),
+    ("VSCode", "VS Code"),
+    ("Code.", "VS Code"),
+    ("Notepad", "记事本"),
+    ("Notepad++", "Notepad++"),
+    ("UltraEdit", "UltraEdit"),
+    ("EmEditor", "EmEditor"),
+    # 浏览器
+    ("Chrome", "Chrome浏览器"),
+    ("Firefox", "火狐浏览器"),
+    ("MSEdge", "Edge浏览器"),
+    ("Opera", "Opera浏览器"),
+    ("Brave", "Brave浏览器"),
+    ("360se", "360安全浏览器"),
+    ("360chrome", "360极速浏览器"),
+    ("QQBrowser", "QQ浏览器"),
+    ("SogouExplorer", "搜狗浏览器"),
+    ("Maxthon", "傲游浏览器"),
+    # 压缩软件
+    ("7-Zip", "7-Zip"),
+    ("WinRAR", "WinRAR"),
+    ("HaoZip", "好压"),
+    ("Bandizip", "Bandizip"),
+    ("360zip", "360压缩"),
+    ("2345haozip", "2345好压"),
+    ("PeaZip", "PeaZip"),
+    # 图片查看/编辑
+    ("Photoshop", "Photoshop"),
+    ("ACDSee", "ACDSee"),
+    ("XnView", "XnView"),
+    ("IrfanView", "IrfanView"),
+    ("Honeyview", "Honeyview"),
+    ("FastStone", "FastStone"),
+    ("PhotoViewer", "照片"),
+    ("mspaint", "画图"),
+    ("Meitu", "美图秀秀"),
+    ("Lightroom", "Lightroom"),
+    ("Illustrator", "Illustrator"),
+    # 办公/PDF
+    ("WPS", "WPS Office"),
+    ("Word", "Word"),
+    ("Excel", "Excel"),
+    ("PowerPoint", "PowerPoint"),
+    ("Acrobat", "Adobe Acrobat"),
+    ("Foxit", "福昕PDF阅读器"),
+    ("SumatraPDF", "Sumatra PDF"),
+    ("PDFXCview", "PDF-XChange Viewer"),
+    # 通讯/办公
+    ("QQ", "QQ"),
+    ("WeChat", "微信"),
+    ("DingTalk", "钉钉"),
+    ("WXWork", "企业微信"),
+    ("TencentMeeting", "腾讯会议"),
+    ("Zoom", "Zoom"),
+    ("Feishu", "飞书"),
+    # 安全/工具
+    ("360safe", "360安全卫士"),
+    ("QQPCMgr", "电脑管家"),
+    ("Huorong", "火绒安全"),
+    ("Everything", "Everything"),
+    ("Listary", "Listary"),
+]
+
+
+def _generate_default_program_names():
+    """生成默认的500+程序名映射表"""
+    names = [
+        # ===== 浏览器 (30) =====
+        ("Chrome", "Chrome浏览器"), ("Firefox", "火狐浏览器"), ("MSEdge", "Edge浏览器"),
+        ("Opera", "Opera浏览器"), ("Brave", "Brave浏览器"), ("360se", "360安全浏览器"),
+        ("360chrome", "360极速浏览器"), ("QQBrowser", "QQ浏览器"), ("SogouExplorer", "搜狗浏览器"),
+        ("Maxthon", "傲游浏览器"), ("Vivaldi", "Vivaldi浏览器"), ("Yandex", "Yandex浏览器"),
+        ("UCWEB", "UC浏览器"), ("LieBao", "猎豹浏览器"), ("BaiduBrowser", "百度浏览器"),
+        ("2345Explorer", "2345浏览器"), ("115Browser", "115浏览器"), ("Sunlogin", "向日葵浏览器"),
+        ("CentBrowser", "百分浏览器"), ("7Star", "七星浏览器"), ("Chedot", "Chedot浏览器"),
+        ("SuperBird", "SuperBird浏览器"), ("Torch", "Torch浏览器"), ("Epic", "Epic浏览器"),
+        ("Comodo", "Comodo浏览器"), ("Avant", "Avant浏览器"), ("GreenBrowser", "绿色浏览器"),
+        ("Slimjet", "Slimjet浏览器"), ("Iridium", "Iridium浏览器"), ("Waterfox", "Waterfox浏览器"),
+        # ===== 视频播放器 (40) =====
+        ("PotPlayer", "PotPlayer"), ("VLC", "VLC媒体播放器"), ("mpc", "MPC-HC"),
+        ("MPC-HC", "MPC-HC"), ("KMPlayer", "KMPlayer"), ("GOM", "GOM Player"),
+        ("QQPlayer", "QQ影音"), ("StormPlayer", "暴风影音"), ("Baofeng", "暴风影音"),
+        ("XLLiveUD", "迅雷看看"), ("iQIYI", "爱奇艺"), ("QQLive", "腾讯视频"),
+        ("Youku", "优酷"), ("Tudou", "土豆"), ("Letv", "乐视视频"),
+        ("PPTV", "PPTV聚力"), ("PPS", "PPS影音"), ("SohuVideo", "搜狐视频"),
+        ("BaiduPlayer", "百度影音"), ("RealPlayer", "RealPlayer"), ("QuickTime", "QuickTime"),
+        ("WMP11", "Windows Media Player"), ("MediaPlayer", "Windows Media Player"),
+        ("PowerDVD", "PowerDVD"), ("WinDVD", "WinDVD"), ("ZoomPlayer", "Zoom Player"),
+        ("BSPlayer", "BS.Player"), ("SMPlayer", "SMPlayer"), ("MPV", "mpv播放器"),
+        ("DivX", "DivX播放器"), ("CorelWinDVD", "WinDVD"), ("Nero", "Nero播放器"),
+        ("ArcSoft", "ArcSoft播放器"), ("Splash", "Splash播放器"), ("5KPlayer", "5KPlayer"),
+        ("Daum", "Daum播放器"), ("POT", "PotPlayer"), ("ALLPlayer", "ALLPlayer"),
+        ("jetAudio", "jetAudio"), ("MediaMonkey", "MediaMonkey"),
+        # ===== 音乐播放器 (35) =====
+        ("foobar", "foobar2000"), ("AIMP", "AIMP"), ("Winamp", "Winamp"),
+        ("iTunes", "iTunes"), ("QQMusic", "QQ音乐"), ("NetEaseMusic", "网易云音乐"),
+        ("KuGou", "酷狗音乐"), ("KuWo", "酷我音乐"), ("BaiduMusic", "百度音乐"),
+        ("XiaMi", "虾米音乐"), ("TTPlayer", "千千静听"), ("BeoPlayer", "BeoPlayer"),
+        ("MusicBee", "MusicBee"), ("MediaMonkey", "MediaMonkey"), ("Songbird", "Songbird"),
+        ("Spotify", "Spotify"), ("AppleMusic", "Apple Music"), ("YouTubeMusic", "YouTube Music"),
+        ("AmazonMusic", "Amazon Music"), ("Pandora", "Pandora"), ("Deezer", "Deezer"),
+        ("Tidal", "Tidal"), ("SoundCloud", "SoundCloud"), ("Bandcamp", "Bandcamp"),
+        ("Audacious", "Audacious"), ("Clementine", "Clementine"), ("Rhythmbox", "Rhythmbox"),
+        ("Banshee", "Banshee"), ("Amarok", "Amarok"), ("Exaile", "Exaile"),
+        ("Guayadeque", "Guayadeque"), ("QuodLibet", "Quod Libet"), ("Lollypop", "Lollypop"),
+        ("GNOMEMusic", "GNOME音乐"), ("Elisa", "Elisa音乐播放器"),
+        # ===== 图片查看/编辑 (45) =====
+        ("Photoshop", "Photoshop"), ("Lightroom", "Lightroom"), ("Illustrator", "Illustrator"),
+        ("ACDSee", "ACDSee"), ("XnView", "XnView"), ("IrfanView", "IrfanView"),
+        ("Honeyview", "Honeyview"), ("FastStone", "FastStone"), ("PhotoViewer", "照片"),
+        ("mspaint", "画图"), ("Meitu", "美图秀秀"), ("Picasa", "Picasa"),
+        ("GooglePhotos", "Google相册"), ("XNViewMP", "XnView MP"), ("Imagine", "Imagine"),
+        ("nomacs", "nomacs"), ("qView", "qView"), ("ImageGlass", "ImageGlass"),
+        ("JPEGView", "JPEGView"), ("SumatraImage", "Sumatra图像"), ("GIMP", "GIMP"),
+        ("PaintNET", "Paint.NET"), ("Krita", "Krita"), ("Inkscape", "Inkscape"),
+        ("Affinity", "Affinity系列"), ("CorelDRAW", "CorelDRAW"), ("Canvas", "Canvas"),
+        ("PhotoScape", "PhotoScape"), ("Photoscape", "PhotoScape"), ("Pixlr", "Pixlr"),
+        ("Fotor", "Fotor"), ("Canva", "Canva"), ("Figma", "Figma"),
+        ("Sketch", "Sketch"), ("XD", "Adobe XD"), ("AfterEffects", "After Effects"),
+        ("Premiere", "Premiere Pro"), ("DaVinci", "DaVinci Resolve"), ("Vegas", "Vegas Pro"),
+        ("Camtasia", "Camtasia"), ("Snagit", "Snagit"), ("Greenshot", "Greenshot"),
+        ("ShareX", "ShareX"), ("Flameshot", "Flameshot"), ("Lightshot", "Lightshot"),
+        # ===== 办公软件 (40) =====
+        ("WPS", "WPS Office"), ("Word", "Word"), ("Excel", "Excel"),
+        ("PowerPoint", "PowerPoint"), ("Office", "Microsoft Office"), ("Outlook", "Outlook"),
+        ("OneNote", "OneNote"), ("Access", "Access"), ("Publisher", "Publisher"),
+        ("Visio", "Visio"), ("Project", "Project"), ("LibreOffice", "LibreOffice"),
+        ("OpenOffice", "OpenOffice"), ("OnlyOffice", "ONLYOFFICE"), ("SoftMaker", "SoftMaker Office"),
+        ("WordPerfect", "WordPerfect"), ("ThinkFree", "ThinkFree Office"), ("Polaris", "Polaris Office"),
+        ("Zoho", "Zoho Office"), ("GoogleDocs", "Google Docs"), ("Evernote", "印象笔记"),
+        ("YoudaoNote", "有道云笔记"), ("WizNote", "为知笔记"), ("Leanote", "Leanote"),
+        ("Notion", "Notion"), ("Obsidian", "Obsidian"), ("Typora", "Typora"),
+        ("MarkText", "MarkText"), ("Zettlr", "Zettlr"), ("Joplin", "Joplin"),
+        ("Logseq", "Logseq"), ("Roam", "Roam Research"), ("Workflowy", "Workflowy"),
+        ("Dynalist", "Dynalist"), ("Checkvist", "Checkvist"), ("Org-mode", "Org-mode"),
+        ("Scrivener", "Scrivener"), ("Ulysses", "Ulysses"), ("iAWriter", "iA Writer"),
+        ("Bear", "Bear笔记"),
+        # ===== PDF阅读器 (25) =====
+        ("Acrobat", "Adobe Acrobat"), ("Foxit", "福昕PDF阅读器"), ("SumatraPDF", "Sumatra PDF"),
+        ("PDFXCview", "PDF-XChange Viewer"), ("PDFXEdit", "PDF-XChange Editor"), ("Nitro", "Nitro PDF"),
+        ("PDFelement", "PDFelement"), ("PhantomPDF", "福昕 PhantomPDF"), ("PowerPDF", "Power PDF"),
+        ("ExpertPDF", "Expert PDF"), ("PDFArchitect", "PDF Architect"), ("Infix", "Infix PDF编辑器"),
+        ("MasterPDF", "Master PDF Editor"), ("PDFsam", "PDFsam"), ("PDF24", "PDF24"),
+        ("PrimoPDF", "PrimoPDF"), ("doPDF", "doPDF"), ("Bullzip", "Bullzip PDF"),
+        ("CutePDF", "CutePDF"), ("novaPDF", "novaPDF"), ("7-PDF", "7-PDF"),
+        ("PDFill", "PDFill"), ("FreePDF", "Free PDF Reader"), ("MuPDF", "MuPDF"),
+        ("Okular", "Okular"), ("Evince", "Evince"),
+        # ===== 压缩软件 (20) =====
+        ("7-Zip", "7-Zip"), ("WinRAR", "WinRAR"), ("HaoZip", "好压"),
+        ("Bandizip", "Bandizip"), ("360zip", "360压缩"), ("2345haozip", "2345好压"),
+        ("PeaZip", "PeaZip"), ("WinZip", "WinZip"), ("IZArc", "IZArc"),
+        ("Ashampoo", "Ashampoo ZIP"), ("PowerArchiver", "PowerArchiver"), ("WinAce", "WinAce"),
+        ("ALZip", "ALZip"), ("UniversalExtractor", "Universal Extractor"), ("7z", "7-Zip"),
+        ("rar", "WinRAR"), ("zip", "压缩文件"), ("tar", "tar归档"),
+        ("gzip", "gzip压缩"), ("bzip2", "bzip2压缩"),
+        # ===== 网盘/下载 (25) =====
+        ("BaiduNetdisk", "百度网盘"), ("Thunder", "迅雷"), ("Xunlei", "迅雷"),
+        ("QQDownload", "QQ旋风"), ("IDM", "IDM下载器"), ("FreeDownloadManager", "FDM下载器"),
+        ("uTorrent", "uTorrent"), ("BitTorrent", "BitTorrent"), ("qBittorrent", "qBittorrent"),
+        ("Transmission", "Transmission"), ("Deluge", "Deluge"), ("Vuze", "Vuze"),
+        ("aria2", "aria2"), ("Motrix", "Motrix"), ("Persepolis", "Persepolis"),
+        ("Xdown", "Xdown"), ("PDown", "PDown"), ("EagleGet", "EagleGet"),
+        ("FlashGet", "快车"), ("Orbit", "Orbit下载器"), ("GetRight", "GetRight"),
+        ("InternetDownloadManager", "IDM"), ("JDownloader", "JDownloader"), ("FreeRapid", "FreeRapid"),
+        ("Mipony", "Mipony"),
+        # ===== 通讯软件 (30) =====
+        ("QQ", "QQ"), ("WeChat", "微信"), ("DingTalk", "钉钉"),
+        ("WXWork", "企业微信"), ("TencentMeeting", "腾讯会议"), ("Zoom", "Zoom"),
+        ("Feishu", "飞书"), ("Lark", "Lark"), ("Skype", "Skype"),
+        ("Teams", "Microsoft Teams"), ("Slack", "Slack"), ("Discord", "Discord"),
+        ("Telegram", "Telegram"), ("WhatsApp", "WhatsApp"), ("Line", "Line"),
+        ("Viber", "Viber"), ("KakaoTalk", "KakaoTalk"), ("WeCom", "企业微信"),
+        ("TIM", "TIM"), ("QQInternational", "QQ国际版"), ("WeChatWork", "企业微信"),
+        ("Aliwangwang", "阿里旺旺"), ("Wangwang", "旺旺"), ("DingTalkLite", "钉钉Lite"),
+        ("ZoomMeeting", "Zoom会议"), ("CiscoWebex", "Webex"), ("GoToMeeting", "GoToMeeting"),
+        ("BlueJeans", "BlueJeans"), ("Join.me", "Join.me"), ("Whereby", "Whereby"),
+        # ===== 安全软件 (30) =====
+        ("360safe", "360安全卫士"), ("QQPCMgr", "电脑管家"), ("Huorong", "火绒安全"),
+        ("Kaspersky", "卡巴斯基"), ("Avast", "Avast"), ("AVG", "AVG杀毒"),
+        ("Norton", "诺顿"), ("McAfee", "迈克菲"), ("Bitdefender", "Bitdefender"),
+        ("ESET", "ESET NOD32"), ("Malwarebytes", "Malwarebytes"), ("Spybot", "Spybot"),
+        ("AdwCleaner", "AdwCleaner"), ("Ccleaner", "CCleaner"), ("Defender", "Windows Defender"),
+        ("WindowsDefender", "Windows Defender"), ("360sd", "360杀毒"), ("360Total", "360Total"),
+        ("BaiduAn", "百度杀毒"), ("Kingsoft", "金山毒霸"), ("Duba", "金山毒霸"),
+        ("Rising", "瑞星杀毒"), ("Jiangmin", "江民杀毒"), ("Virus", "杀毒软件"),
+        ("ClamWin", "ClamWin"), ("ComodoAV", "Comodo杀毒"), ("Panda", "熊猫杀毒"),
+        ("F-Secure", "F-Secure"), ("TrendMicro", "趋势科技"), ("Sophos", "Sophos"),
+        # ===== 开发工具 (50) =====
+        ("VSCode", "VS Code"), ("Code.", "VS Code"), ("VisualStudio", "Visual Studio"),
+        ("IntelliJ", "IntelliJ IDEA"), ("PyCharm", "PyCharm"), ("WebStorm", "WebStorm"),
+        ("CLion", "CLion"), ("GoLand", "GoLand"), ("Rider", "Rider"),
+        ("PhpStorm", "PhpStorm"), ("RubyMine", "RubyMine"), ("AppCode", "AppCode"),
+        ("DataGrip", "DataGrip"), ("AndroidStudio", "Android Studio"), ("Eclipse", "Eclipse"),
+        ("NetBeans", "NetBeans"), ("Sublime", "Sublime Text"), ("Notepad++", "Notepad++"),
+        ("Notepad", "记事本"), ("UltraEdit", "UltraEdit"), ("EmEditor", "EmEditor"),
+        ("Vim", "Vim"), ("Neovim", "Neovim"), ("Emacs", "Emacs"),
+        ("Atom", "Atom"), ("Brackets", "Brackets"), ("CodeBlocks", "Code::Blocks"),
+        ("Dev-C++", "Dev-C++"), ("CodeLite", "CodeLite"), ("Geany", "Geany"),
+        ("Kate", "Kate"), ("KDevelop", "KDevelop"), ("Anjuta", "Anjuta"),
+        ("Xcode", "Xcode"), ("Swift", "Swift"), ("Cocoa", "Cocoa"),
+        ("Unity", "Unity"), ("Unreal", "虚幻引擎"), ("Godot", "Godot引擎"),
+        ("GameMaker", "GameMaker"), ("Construct", "Construct"), ("RPGMaker", "RPG Maker"),
+        ("RenPy", "Ren'Py"), ("Twine", "Twine"), ("Ink", "Ink"),
+        ("Git", "Git"), ("GitHub", "GitHub Desktop"), ("GitKraken", "GitKraken"),
+        ("Sourcetree", "Sourcetree"), ("TortoiseGit", "TortoiseGit"), ("TortoiseSVN", "TortoiseSVN"),
+        # ===== 系统工具 (40) =====
+        ("Everything", "Everything"), ("Listary", "Listary"), ("Wox", "Wox"),
+        ("PowerToys", "PowerToys"), ("Launchy", "Launchy"), ("Keypirinha", "Keypirinha"),
+        ("utools", "uTools"), ("Quicker", "Quicker"), ("Snipaste", "Snipaste"),
+        ("Ditto", "Ditto"), ("CopyQ", "CopyQ"), ("ClipX", "ClipX"),
+        ("1Clipboard", "1Clipboard"), ("ClipboardFusion", "ClipboardFusion"), ("ArsClip", "ArsClip"),
+        ("Revo", "Revo Uninstaller"), ("Geek", "Geek Uninstaller"), ("IObit", "IObit Uninstaller"),
+        ("AshampooUninstaller", "Ashampoo卸载"), ("TotalUninstall", "Total Uninstall"), ("YourUninstaller", "Your Uninstaller"),
+        ("CCleaner", "CCleaner"), ("BleachBit", "BleachBit"), ("CleanMaster", "清理大师"),
+        ("WiseCare", "Wise Care 365"), ("AdvancedSystemCare", "Advanced SystemCare"), ("TuneUp", "TuneUp Utilities"),
+        ("Glary", "Glary Utilities"), ("WinOptimizer", "WinOptimizer"), ("SystemMechanic", "System Mechanic"),
+        ("ProcessExplorer", "Process Explorer"), ("ProcessHacker", "Process Hacker"), ("SystemInformer", "System Informer"),
+        ("TaskManager", "任务管理器"), ("ResourceMonitor", "资源监视器"), ("PerformanceMonitor", "性能监视器"),
+        ("Autoruns", "Autoruns"), ("ProcessMonitor", "Process Monitor"), ("Regmon", "Regmon"),
+        ("Filemon", "Filemon"), ("TCPView", "TCPView"),
+        # ===== 游戏平台 (20) =====
+        ("Steam", "Steam"), ("EpicGames", "Epic Games"), ("Origin", "Origin"),
+        ("Uplay", "Uplay"), ("GOG", "GOG Galaxy"), ("Battle.net", "战网"),
+        ("WeGame", "WeGame"), ("TGP", "TGP"), ("QQGame", "QQ游戏"),
+        ("GameForWindows", "Games for Windows"), ("Rockstar", "Rockstar Games Launcher"), ("Bethesda", "Bethesda.net"),
+        ("Paradox", "Paradox Launcher"), ("Ankama", "Ankama Launcher"), ("Glyph", "Glyph"),
+        ("RiotClient", "Riot客户端"), ("Valorant", "Valorant"), ("LeagueClient", "英雄联盟"),
+        ("CrossFire", "穿越火线"), ("DNF", "地下城与勇士"),
+        # ===== 虚拟机/远程 (20) =====
+        ("VMware", "VMware"), ("VirtualBox", "VirtualBox"), ("Hyper-V", "Hyper-V"),
+        ("Parallels", "Parallels"), ("QEMU", "QEMU"), ("KVM", "KVM"),
+        ("Xen", "Xen"), ("Docker", "Docker"), ("Podman", "Podman"),
+        ("WSL", "WSL"), ("TeamViewer", "TeamViewer"), ("AnyDesk", "AnyDesk"),
+        ("向日葵", "向日葵远程"), ("Sunlogin", "向日葵远程"), ("ToDesk", "ToDesk"),
+        ("RustDesk", "RustDesk"), ("ChromeRemote", "Chrome远程桌面"), ("RemoteDesktop", "远程桌面"),
+        ("mstsc", "远程桌面"), ("VNC", "VNC"),
+        # ===== 其他常用 (30) =====
+        ("MuMu", "MuMu模拟器"), ("BlueStacks", "蓝叠模拟器"), ("Nox", "夜神模拟器"),
+        ("LDPlayer", "雷电模拟器"), ("MEmu", "逍遥模拟器"), ("Droid4X", "海马玩模拟器"),
+        ("iTools", "iTools"), ("PP助手", "PP助手"), ("爱思助手", "爱思助手"),
+        ("XY助手", "XY苹果助手"), ("同步推", "同步推"), ("快用", "快用苹果助手"),
+        ("Calibre", "Calibre电子书"), ("Kindle", "Kindle"), ("AdobeDigital", "Adobe Digital Editions"),
+        ("FBReader", "FBReader"), ("SumatraEpub", "Sumatra电子书"), ("Icecream", "Icecream电子书"),
+        ("Stellarium", "Stellarium"), ("GoogleEarth", "Google地球"), ("NASA", "NASA应用"),
+        ("HandBrake", "HandBrake"), ("FormatFactory", "格式工厂"), ("XMediaRecode", "XMedia Recode"),
+        ("Freemake", "Freemake视频转换器"), ("AnyVideo", "Any Video Converter"), ("WinX", "WinX视频转换器"),
+        ("Movavi", "Movavi视频转换器"), ("Aiseesoft", "Aiseesoft"), ("Wondershare", "万兴"),
+        # ===== 短视频/内容平台 (30) =====
+        ("BiliBili", "哔哩哔哩"), ("哔哩哔哩", "哔哩哔哩"), ("bilibili", "哔哩哔哩"),
+        ("JianYing", "剪映"), ("CapCut", "剪映国际版"), ("剪映", "剪映"),
+        ("Douyin", "抖音"), ("TikTok", "抖音国际版"), ("抖音", "抖音"),
+        ("Kwai", "快手"), ("快手", "快手"), ("XiguaVideo", "西瓜视频"), ("西瓜视频", "西瓜视频"),
+        ("Toutiao", "今日头条"), ("今日头条", "今日头条"), ("Weibo", "微博"), ("微博", "微博"),
+        ("Xiaohongshu", "小红书"), ("RedNote", "小红书"), ("小红书", "小红书"),
+        ("Zhihu", "知乎"), ("知乎", "知乎"), ("MangoTV", "芒果TV"), ("芒果TV", "芒果TV"),
+        ("Sohu", "搜狐"), ("NeteaseVideo", "网易视频"), ("163", "网易"),
+        ("Quark", "夸克浏览器"), ("夸克", "夸克"), ("UCBrowser", "UC浏览器"),
+        # ===== 网盘/云文档补充 (20) =====
+        ("AliyunDrive", "阿里云盘"), ("aDrive", "阿里云盘"), ("阿里云盘", "阿里云盘"),
+        ("TianyiCloud", "天翼云盘"), ("天翼云盘", "天翼云盘"), ("115", "115网盘"),
+        ("115Pan", "115网盘"), ("QuarkPan", "夸克网盘"), ("123Pan", "123云盘"),
+        ("123Yun", "123云盘"), ("TencentDocs", "腾讯文档"), ("腾讯文档", "腾讯文档"),
+        ("Shimo", "石墨文档"), ("石墨文档", "石墨文档"), ("Youdao", "有道"),
+        ("有道", "有道"), ("YoudaoDict", "有道词典"), ("NeteaseMail", "网易邮箱"),
+        ("MailMaster", "网易邮箱大师"), ("Foxmail", "Foxmail"),
+        # ===== Adobe 全家桶 (60) =====
+        ("Photoshop", "Adobe Photoshop"), ("PhotoshopCC", "Adobe Photoshop"), ("Ps", "Photoshop"),
+        ("Illustrator", "Adobe Illustrator"), ("Ai", "Illustrator"), ("InDesign", "Adobe InDesign"),
+        ("Premiere", "Adobe Premiere"), ("PremierePro", "Adobe Premiere Pro"), ("Pr", "Premiere Pro"),
+        ("AfterEffects", "Adobe After Effects"), ("AfterFX", "After Effects"), ("Ae", "After Effects"),
+        ("Lightroom", "Adobe Lightroom"), ("LightroomClassic", "Lightroom Classic"), ("Lr", "Lightroom"),
+        ("CameraRaw", "Camera Raw"), ("Bridge", "Adobe Bridge"), ("Audition", "Adobe Audition"),
+        ("Animate", "Adobe Animate"), ("Flash", "Adobe Flash Player"), ("Dreamweaver", "Dreamweaver"),
+        ("Acrobat", "Adobe Acrobat"), ("AcrobatReader", "Adobe Acrobat Reader"), ("AcroRd32", "Adobe Reader"),
+        ("InCopy", "Adobe InCopy"), ("Substance", "Adobe Substance"), ("Dimension", "Adobe Dimension"),
+        ("Fresco", "Adobe Fresco"), ("PremiereRush", "Adobe Premiere Rush"), ("XD", "Adobe XD"),
+        ("Firefly", "Adobe Firefly"), ("CharacterAnimator", "Character Animator"), ("MediaEncoder", "Media Encoder"),
+        ("Prelude", "Adobe Prelude"), ("SpeedGrade", "Adobe SpeedGrade"), ("MediaServer", "Adobe Media Server"),
+        ("AdobeUpdate", "Adobe 更新"), ("CreativeCloud", "Adobe Creative Cloud"), ("AdobeCreativeCloud", "Adobe Creative Cloud"),
+        ("AdobeAIR", "Adobe AIR"), ("Shockwave", "Shockwave Player"), ("AdobeFlashPlayer", "Flash Player"),
+        ("AdobeReaderDC", "Acrobat Reader DC"), ("PhotoshopElements", "Photoshop Elements"), ("PremiereElements", "Premiere Elements"),
+        ("AuditionCC", "Audition CC"), ("AnimateCC", "Animate CC"), ("Fuse", "Adobe Fuse"),
+        ("Spark", "Adobe Spark"), ("Aero", "Adobe Aero"), ("Capture", "Adobe Capture"),
+        ("Scout", "Adobe Scout"), ("ExtendScript", "ExtendScript"), ("ExtensionManager", "Adobe Extension Manager"),
+        ("DownloadManager", "Adobe Download Manager"), ("ApplicationManager", "Adobe Application Manager"),
+        ("CSS", "Adobe CSS"), ("AdobeDigitalPublishing", "Digital Publishing"), ("Behance", "Behance"),
+        # ===== Microsoft 全家桶 (70) =====
+        ("WinWord", "Microsoft Word"), ("Word.Application", "Microsoft Word"), ("WordPad", "写字板"),
+        ("Excel.Application", "Microsoft Excel"), ("Excel", "Microsoft Excel"), ("PowerPoint.Application", "PowerPoint"),
+        ("PowerPoint", "Microsoft PowerPoint"), ("Outlook.Application", "Microsoft Outlook"), ("Outlook", "Outlook"),
+        ("OneNote", "OneNote"), ("OneNote.Application", "OneNote"), ("Access.Application", "Microsoft Access"),
+        ("Access", "Microsoft Access"), ("Publisher.Application", "Microsoft Publisher"), ("Publisher", "Publisher"),
+        ("Visio.Application", "Microsoft Visio"), ("Visio", "Microsoft Visio"), ("Project.Application", "Microsoft Project"),
+        ("MSProject", "Microsoft Project"), ("Lync", "Skype for Business"), ("SkypeForBusiness", "Skype for Business"),
+        ("Teams", "Microsoft Teams"), ("MS-Teams", "Microsoft Teams"), ("OfficeClickToRun", "Office Click-to-Run"),
+        ("OICE", "Office"), ("MSOffice", "Microsoft Office"), ("Office16", "Microsoft Office 2016"),
+        ("Wordpad", "写字板"), ("WindowsMediaPlayer", "Windows Media Player"), ("wmplayer", "Windows Media Player"),
+        ("MSPaint", "画图"), ("mspaint", "画图"), ("Paint3D", "画图3D"),
+        ("MicrosoftEdge", "Microsoft Edge"), ("msedge", "Microsoft Edge"), ("EdgeView2", "Edge"),
+        ("InternetExplorer", "Internet Explorer"), ("iexplore", "Internet Explorer"), ("IEXPLORE", "Internet Explorer"),
+        ("WindowsExplorer", "资源管理器"), ("explorer", "资源管理器"), ("FileExplorer", "文件资源管理器"),
+        ("WinRAR", "WinRAR"), ("7-Zip", "7-Zip"), ("7zFM", "7-Zip"),
+        ("NotepadApplication", "记事本"), ("NotePad", "记事本"), ("WindowsTerminal", "Windows Terminal"),
+        ("PowerShell", "PowerShell"), ("powershell", "PowerShell"), ("Cmd", "命令提示符"),
+        ("cmd", "命令提示符"), ("ControlPanel", "控制面板"), ("MSConfig", "系统配置"),
+        ("Regedit", "注册表编辑器"), ("regedit", "注册表编辑器"), ("TaskManager", "任务管理器"),
+        ("Taskmgr", "任务管理器"), ("Calc", "计算器"), ("Calculator", "计算器"),
+        ("SnippingTool", "截图工具"), ("截图工具", "截图工具"), ("Clipchamp", "Clipchamp"),
+        ("WindowsPhotos", "照片"), ("Microsoft.Photos", "照片"), ("WindowsCamera", "相机"),
+        ("Groove", "Groove音乐"), ("WindowsMail", "邮件"), ("MicrosoftToDo", "微软待办"),
+        ("StickyNotes", "便笺"), ("WindowsMaps", "地图"), ("Solitaire", "纸牌"),
+        # ===== JetBrains 全家桶 (30) =====
+        ("IntelliJ", "IntelliJ IDEA"), ("IntelliJIDEA", "IntelliJ IDEA"), ("IDEA", "IntelliJ IDEA"),
+        ("PyCharm", "PyCharm"), ("pycharm", "PyCharm"), ("WebStorm", "WebStorm"),
+        ("PhpStorm", "PhpStorm"), ("GoLand", "GoLand"), ("RubyMine", "RubyMine"),
+        ("CLion", "CLion"), ("DataGrip", "DataGrip"), ("Rider", "Rider"),
+        ("AppCode", "AppCode"), ("ReSharper", "ReSharper"), ("dotCover", "dotCover"),
+        ("dotTrace", "dotTrace"), ("dotMemory", "dotMemory"), ("TeamCity", "TeamCity"),
+        ("YouTrack", "YouTrack"), ("Space", "JetBrains Space"), ("Fleet", "JetBrains Fleet"),
+        ("Aqua", "JetBrains Aqua"), ("Gateway", "JetBrains Gateway"), ("JetBrainsToolbox", "JetBrains Toolbox"),
+        ("Toolbox", "JetBrains Toolbox"), ("androidstudio", "Android Studio"), ("AndroidStudio", "Android Studio"),
+        ("Xcode", "Xcode"), ("xcode", "Xcode"), ("SwiftPlaygrounds", "Swift Playgrounds"),
+        # ===== Google 应用 (40) =====
+        ("GoogleChrome", "Google Chrome"), ("chrome", "Google Chrome"), ("Chrome", "Google Chrome"),
+        ("GoogleDrive", "Google Drive"), ("GDrive", "Google Drive"), ("GooglePhotos", "Google 相册"),
+        ("GoogleDocs", "Google Docs"), ("GoogleSheets", "Google Sheets"), ("GoogleSlides", "Google Slides"),
+        ("GoogleMeet", "Google Meet"), ("GoogleCalendar", "Google 日历"), ("GoogleMaps", "Google 地图"),
+        ("GoogleEarthPro", "Google 地球"), ("GoogleTranslate", "Google 翻译"), ("GoogleKeep", "Google Keep"),
+        ("GooglePlayGames", "Google Play Games"), ("GoogleUpdate", "Google 更新"), ("GoogleUpdater", "Google 更新"),
+        ("GoogleDriveFileStream", "Google Drive 桌面版"), ("GoogleBackupAndSync", "Google 备份与同步"),
+        ("GoogleJapaneseInput", "谷歌日文输入法"), ("GooglePinyin", "谷歌拼音"), ("GoogleJapaneseIME", "谷歌日文输入法"),
+        ("GoogleHangouts", "Hangouts"), ("Gmail", "Gmail"), ("Youtube", "YouTube"),
+        ("YouTube", "YouTube"), ("GoogleChromeEnterprise", "Chrome 企业版"), ("GoogleEarthPlugin", "Google Earth 插件"),
+        ("AndroidFileTransfer", "Android 文件传输"), ("GoogleFusionTables", "Fusion Tables"),
+        ("GoogleAppLauncher", "Google 应用启动器"), ("GoogleDriveSync", "Google Drive 同步"),
+        ("GoogleVoice", "Google Voice"), ("GoogleContacts", "Google 通讯录"), ("GoogleTasks", "Google Tasks"),
+        ("GoogleMessages", "Google Messages"), ("GoogleClassroom", "Google Classroom"), ("GoogleJamboard", "Google Jamboard"),
+        # ===== Apple 应用 (35) =====
+        ("iTunes", "iTunes"), ("AppleMusic", "Apple Music"), ("AppleTV", "Apple TV"),
+        ("iCloud", "iCloud"), ("iCloudDrive", "iCloud 云盘"), ("iCloudPhotos", "iCloud 照片"),
+        ("iCloudBackup", "iCloud 备份"), ("iCloudMail", "iCloud 邮件"), ("iCloudKeychain", "iCloud 钥匙串"),
+        ("iBooks", "iBooks"), ("AppleBooks", "Apple Books"), ("GarageBand", "GarageBand"),
+        ("LogicPro", "Logic Pro"), ("FinalCut", "Final Cut Pro"), ("FinalCutPro", "Final Cut Pro"),
+        ("Motion", "Apple Motion"), ("Compressor", "Apple Compressor"), ("MainStage", "MainStage"),
+        ("Safari", "Safari"), ("safari", "Safari"), ("iMovie", "iMovie"),
+        ("Pages", "Apple Pages"), ("Numbers", "Apple Numbers"), ("Keynote", "Apple Keynote"),
+        ("AppleConfigurator", "Apple Configurator"), ("AppleSoftwareUpdate", "Apple 软件更新"), ("AppleMobileDevice", "Apple 移动设备"),
+        ("Bonjour", "Bonjour"), ("iTunesHelper", "iTunes 助手"), ("AirPort", "AirPort"),
+        ("QuickTimePlayer", "QuickTime Player"), ("Photos", "Apple 照片"), ("Mail", "Apple 邮件"),
+        ("Calendar", "Apple 日历"), ("Notes", "Apple 备忘录"),
+        # ===== 数据库/服务器工具 (50) =====
+        ("MySQL", "MySQL"), ("mysql", "MySQL"), ("MySQLWorkbench", "MySQL Workbench"),
+        ("MariaDB", "MariaDB"), ("PostgreSQL", "PostgreSQL"), ("pgAdmin", "pgAdmin"),
+        ("SQLServer", "Microsoft SQL Server"), ("MSSQL", "SQL Server"), ("SqlServerManagement", "SSMS"),
+        ("SQLite", "SQLite"), ("SQLiteStudio", "SQLiteStudio"), ("DBBrowser", "DB Browser for SQLite"),
+        ("Oracle", "Oracle"), ("OracleDatabase", "Oracle 数据库"), ("SQLDeveloper", "Oracle SQL Developer"),
+        ("MongoDB", "MongoDB"), ("mongodb", "MongoDB"), ("MongoCompass", "MongoDB Compass"),
+        ("Redis", "Redis"), ("redis", "Redis"), ("Memcached", "Memcached"),
+        ("Cassandra", "Cassandra"), ("ElasticSearch", "Elasticsearch"), ("Kibana", "Kibana"),
+        ("ClickHouse", "ClickHouse"), ("InfluxDB", "InfluxDB"), ("Neo4j", "Neo4j"),
+        ("Firebird", "Firebird"), ("H2Database", "H2"), ("Derby", "Apache Derby"),
+        ("Nginx", "Nginx"), ("nginx", "Nginx"), ("Apache", "Apache HTTP Server"),
+        ("httpd", "Apache"), ("IIS", "Internet Information Services"), ("Tomcat", "Apache Tomcat"),
+        ("Jetty", "Jetty"), ("WildFly", "WildFly"), ("Node", "Node.js"),
+        ("nodejs", "Node.js"), ("DockerDesktop", "Docker Desktop"), ("Kubernetes", "Kubernetes"),
+        ("kubectl", "kubectl"), ("Minikube", "Minikube"), ("Vagrant", "Vagrant"),
+        ("Postman", "Postman"), ("postman", "Postman"), ("Insomnia", "Insomnia"),
+        ("Navicat", "Navicat"), ("navicat", "Navicat"), ("DBeaver", "DBeaver"),
+        # ===== 开发工具 (80) =====
+        ("Git", "Git"), ("git", "Git"), ("GitHubDesktop", "GitHub Desktop"),
+        ("GitHub", "GitHub"), ("GitLab", "GitLab"), ("GitKraken", "GitKraken"),
+        ("SourceTree", "SourceTree"), ("TortoiseGit", "TortoiseGit"), ("TortoiseSVN", "TortoiseSVN"),
+        ("SVN", "Subversion"), ("Subversion", "Subversion"), ("Mercurial", "Mercurial"),
+        ("Fork", "Fork"), ("Sourcetree", "SourceTree"), ("Gitee", "Gitee"), ("码云", "Gitee"),
+        ("VisualStudio", "Visual Studio"), ("VisualStudioCode", "Visual Studio Code"), ("vscode", "VS Code"),
+        ("VSCodium", "VSCodium"), ("Codeblocks", "Code::Blocks"), ("CodeBlocks", "Code::Blocks"),
+        ("Eclipse", "Eclipse"), ("eclipse", "Eclipse"), ("NetBeans", "NetBeans"),
+        ("Dev-Cpp", "Dev-C++"), ("DevCpp", "Dev-C++"), ("CodeLite", "CodeLite"),
+        ("QtCreator", "Qt Creator"), ("qtcreator", "Qt Creator"), ("Qt", "Qt"),
+        ("CMake", "CMake"), ("cmake", "CMake"), ("Make", "GNU Make"),
+        ("GCC", "GCC"), ("MinGW", "MinGW"), ("MSYS2", "MSYS2"),
+        ("Cygwin", "Cygwin"), ("WSL2", "WSL"), ("WSL", "WSL"),
+        ("Python", "Python"), ("python", "Python"), ("Anaconda", "Anaconda"),
+        ("conda", "Conda"), ("Miniconda", "Miniconda"), ("Jupyter", "Jupyter"),
+        ("jupyter", "Jupyter"), ("Spyder", "Spyder"), ("RStudio", "RStudio"),
+        ("R-Studio", "R"), ("RProject", "R"), ("Matlab", "MATLAB"),
+        ("MATLAB", "MATLAB"), ("Octave", "GNU Octave"), ("Scilab", "Scilab"),
+        ("Wolfram", "Wolfram Mathematica"), ("Mathematica", "Mathematica"), ("Maple", "Maple"),
+        ("Stata", "Stata"), ("SPSS", "IBM SPSS"), ("spss", "SPSS"),
+        ("SAS", "SAS"), ("Minitab", "Minitab"), ("OriginLab", "Origin"),
+        ("origin", "Origin"), ("Gnuplot", "gnuplot"), ("GraphPad", "GraphPad Prism"),
+        ("LaTeX", "LaTeX"), ("TeXworks", "TeXworks"), ("TexStudio", "TeXstudio"),
+        ("MiKTeX", "MiKTeX"), ("TeXLive", "TeX Live"), ("Proteus", "Proteus"),
+        ("Keil", "Keil"), ("KeilMDK", "Keil MDK"), ("IAR", "IAR Embedded Workbench"),
+        ("Altium", "Altium Designer"), ("AltiumDesigner", "Altium Designer"), ("KiCad", "KiCad"),
+        ("EasyEDA", "立创EDA"), ("立创EDA", "立创EDA"), ("LTspice", "LTspice"),
+        ("Multisim", "Multisim"), ("LabVIEW", "LabVIEW"), ("HBuilder", "HBuilder"),
+        ("HBuilderX", "HBuilderX"), ("微信开发者工具", "微信开发者工具"), ("wechatdevtools", "微信开发者工具"),
+        ("NetSupport", "NetSupport"), ("BeyondCompare", "Beyond Compare"), ("BeyondCompare4", "Beyond Compare"),
+        ("WinMerge", "WinMerge"), ("Meld", "Meld"), ("diff", "Diff"),
+        # ===== 浏览器/网络 (60) =====
+        ("Firefox", "Mozilla Firefox"), ("firefox", "Mozilla Firefox"), ("MozillaFirefox", "Mozilla Firefox"),
+        ("Waterfox", "Waterfox"), ("Palemoon", "Pale Moon"), ("PaleMoon", "Pale Moon"),
+        ("Opera", "Opera"), ("opera", "Opera"), ("OperaGX", "Opera GX"),
+        ("Vivaldi", "Vivaldi"), ("Brave", "Brave"), ("brave", "Brave"),
+        ("TorBrowser", "Tor Browser"), ("Tor", "Tor"), ("Maxthon", "傲游浏览器"),
+        ("傲游", "傲游浏览器"), ("SogouExplorer", "搜狗浏览器"), ("搜狗浏览器", "搜狗浏览器"),
+        ("QQBrowser", "QQ浏览器"), ("QQ浏览器", "QQ浏览器"), ("TencentBrowser", "QQ浏览器"),
+        ("360Chrome", "360安全浏览器"), ("360安全浏览器", "360安全浏览器"), ("360SE", "360安全浏览器"),
+        ("360", "360"), ("LBBROWSER", "猎豹浏览器"), ("猎豹", "猎豹浏览器"),
+        ("Cheetah", "猎豹浏览器"), ("Liebao", "猎豹浏览器"), ("2345Explorer", "2345加速浏览器"),
+        ("2345", "2345"), ("115Browser", "115浏览器"), ("XBrowser", "X浏览器"),
+        ("Via", "Via浏览器"), ("YandexBrowser", "Yandex 浏览器"), ("Yandex", "Yandex"),
+        ("SamsungInternet", "三星浏览器"), ("DuckDuckGo", "DuckDuckGo"), ("Whale", "Whale 浏览器"),
+        ("CentBrowser", "CentBrowser"), ("ChromePlus", "ChromePlus"), ("SRWareIron", "Iron"),
+        ("ComodoDragon", "Comodo Dragon"), ("AvastSecureBrowser", "Avast Secure Browser"),
+        ("AVGBrowser", "AVG Browser"), ("AVG", "AVG"), ("NortonSecure", "Norton Secure"),
+        ("FirefoxDeveloper", "Firefox Developer Edition"), ("FirefoxNightly", "Firefox Nightly"),
+        ("FirefoxESR", "Firefox ESR"), ("ChromeCanary", "Chrome Canary"), ("ChromeDev", "Chrome Dev"),
+        ("ChromeBeta", "Chrome Beta"), ("EdgeCanary", "Edge Canary"), ("EdgeBeta", "Edge Beta"),
+        ("Flock", "Flock"), ("RockMelt", "RockMelt"), ("SeaMonkey", "SeaMonkey"),
+        ("Konqueror", "Konqueror"), ("Lynx", "Lynx"), ("Epiphany", "Epiphany"),
+        ("NetCaptor", "NetCaptor"), ("GreenBrowser", "GreenBrowser"), ("360极速浏览器", "360极速浏览器"),
+        ("360ChromeX", "360极速浏览器X"), ("搜狗高速浏览器", "搜狗高速浏览器"), ("QQ浏览器极速版", "QQ浏览器"),
+        # ===== 输入法 (40) =====
+        ("SogouPinyin", "搜狗输入法"), ("搜狗拼音", "搜狗输入法"), ("SogouInput", "搜狗输入法"),
+        ("搜狗五笔", "搜狗五笔"), ("SgInput", "搜狗输入法"), ("QQPinyin", "QQ拼音输入法"),
+        ("QQ输入法", "QQ输入法"), ("QQWubi", "QQ五笔"), ("QQ五笔", "QQ五笔"),
+        ("BaiduPinyin", "百度输入法"), ("百度输入法", "百度输入法"), ("BaiduIme", "百度输入法"),
+        ("BaiduType", "百度输入法"), ("MicrosoftPinyin", "微软拼音"), ("微软拼音", "微软拼音"),
+        ("MicrosoftWubi", "微软五笔"), ("微软五笔", "微软五笔"), ("iFlyIME", "讯飞输入法"),
+        ("讯飞输入法", "讯飞输入法"), ("讯飞语音", "讯飞语音"), ("iFlytek", "科大讯飞"),
+        ("手心输入法", "手心输入法"), ("ShouXin", "手心输入法"), ("XunfeiIME", "讯飞输入法"),
+        ("华宇拼音", "华宇拼音"), ("紫光输入法", "紫光输入法"), ("unispim", "紫光输入法"),
+        ("GooglePinyinInput", "谷歌拼音"), ("谷歌拼音", "谷歌拼音"), ("谷歌输入法", "谷歌输入法"),
+        ("BingInput", "必应输入法"), ("必应输入法", "必应输入法"), ("Rime", "小狼毫输入法"),
+        ("小狼毫", "小狼毫输入法"), ("Weasel", "小狼毫"), ("QQWubiInput", "QQ五笔"),
+        ("速成输入法", "速成输入法"), ("仓颉输入法", "仓颉输入法"), ("郑码输入法", "郑码"),
+        ("五笔输入法", "五笔输入法"), ("极点五笔", "极点五笔"), ("万能五笔", "万能五笔"),
+        # ===== 安全/杀毒 (70) =====
+        ("360Safe", "360安全卫士"), ("360安全卫士", "360安全卫士"), ("360", "360安全卫士"),
+        ("360Tray", "360安全卫士"), ("360sd", "360杀毒"), ("360杀毒", "360杀毒"),
+        ("360TotalSecurity", "360国际版"), ("360InternetSecurity", "360国际版"),
+        ("QQPCMgr", "腾讯电脑管家"), ("腾讯电脑管家", "腾讯电脑管家"), ("电脑管家", "腾讯电脑管家"),
+        ("QQPCMgrSetup", "腾讯电脑管家"), ("Huorong", "火绒安全"), ("火绒", "火绒安全"),
+        ("HipsTray", "火绒安全"), ("火绒剑", "火绒剑"), ("Wsys", "火绒"),
+        ("Kaspersky", "卡巴斯基"), ("卡巴斯基", "卡巴斯基"), ("KIS", "卡巴斯基"),
+        ("KasperskyAntiVirus", "卡巴斯基反病毒"), ("avast", "Avast"), ("Avast", "Avast"),
+        ("AvastAntivirus", "Avast"), ("AVG", "AVG"), ("avgtray", "AVG"),
+        ("Norton", "诺顿"), ("诺顿", "诺顿"), ("NortonSecurity", "Norton Security"),
+        ("Symantec", "赛门铁克"), ("赛门铁克", "赛门铁克"), ("NIS", "Norton Internet Security"),
+        ("McAfee", "迈克菲"), ("迈克菲", "迈克菲"), ("McAfeeAntivirus", "McAfee"),
+        ("ESET", "ESET"), ("ESETNOD32", "ESET NOD32"), ("NOD32", "NOD32"),
+        ("Bitdefender", "比特梵德"), ("BitDefender", "Bitdefender"), ("GData", "G Data"),
+        ("Avira", "小红伞"), ("小红伞", "小红伞"), ("AviraAntivirus", "Avira"),
+        ("TrendMicro", "趋势科技"), ("趋势科技", "趋势科技"), ("Panda", "熊猫卫士"),
+        ("PandaAntivirus", "Panda"), ("F-Secure", "F-Secure"), ("FSecure", "F-Secure"),
+        ("Malwarebytes", "Malwarebytes"), ("malwarebytes", "Malwarebytes"), ("Webroot", "Webroot"),
+        ("Comodo", "Comodo"), ("ComodoInternetSecurity", "Comodo"), ("Defender", "Windows Defender"),
+        ("WindowsDefender", "Windows Defender"), ("MpCmdRun", "Windows Defender"), ("DefenderUI", "Defender"),
+        ("ZoneAlarm", "ZoneAlarm"), ("Spybot", "Spybot"), ("AdAware", "Ad-Aware"),
+        ("SuperAntiSpyware", "SuperAntiSpyware"), ("HijackThis", "HijackThis"), ("CCleaner", "CCleaner"),
+        ("ccleaner", "CCleaner"), ("Piriform", "Piriform"), ("GlaryUtilities", "Glary Utilities"),
+        ("WiseCleaner", "Wise 清理"), ("Wise", "Wise"), ("DismPlus", "Dism++"),
+        ("DISMPlus", "Dism++"), ("Dism", "Dism"), ("NTLite", "NTLite"),
+        ("MSMG", "MSMG Toolkit"), ("Hiren", "Hiren's BootCD"),
+        # ===== 压缩工具 (35) =====
+        ("BandiZip", "Bandizip"), ("Bandizip", "Bandizip"), ("360压缩", "360压缩"),
+        ("360zip", "360压缩"), ("好压", "好压"), ("2345好压", "好压"),
+        ("HaoZip", "好压"), ("快压", "快压"), ("KuaiZip", "快压"),
+        ("快解压", "快解压"), ("WinZip", "WinZip"), ("winzip", "WinZip"),
+        ("PeaZip", "PeaZip"), ("peazip", "PeaZip"), ("IZArc", "IZArc"),
+        ("7z", "7-Zip"), ("ZIP", "ZIP"), ("WinMount", "WinMount"),
+        ("DaemonTools", "Daemon Tools"), ("DaemonToolsLite", "Daemon Tools Lite"), ("Alcohol", "Alcohol 120%"),
+        ("UltraISO", "UltraISO"), ("ultraiso", "UltraISO"), ("PowerISO", "PowerISO"),
+        ("PowerIso", "PowerISO"), ("MagicISO", "MagicISO"), ("AnyToISO", "AnyToISO"),
+        ("ISOBurner", "ISO Burner"), ("ImgBurn", "ImgBurn"), ("InfraRecorder", "InfraRecorder"),
+        ("Nero", "Nero"), ("nero", "Nero"), ("Ashampoo", "Ashampoo"),
+        ("WinCDEmu", "WinCDEmu"), ("VirtualCloneDrive", "Virtual CloneDrive"),
+        # ===== 音视频播放 (60) =====
+        ("MPC-HC", "MPC-HC"), ("mpc-hc", "MPC-HC"), ("MPC-BE", "MPC-BE"),
+        ("mpc-be", "MPC-BE"), ("PotPlayerMini", "PotPlayer"), ("SMPlayer", "SMPlayer"),
+        ("KMPlayer64", "KMPlayer"), ("KMPlayer32", "KMPlayer"), ("DaumPotPlayer", "PotPlayer"),
+        ("HoneyView", "HoneyView"), ("XnView", "XnView"), ("IrfanView", "IrfanView"),
+        ("ACDSee", "ACDSee"), ("acdsee", "ACDSee"), ("ACDSeePhotoStudio", "ACDSee"),
+        ("FastStone", "FastStone Image Viewer"), ("FastStoneViewer", "FastStone"), ("Honeycam", "Honeycam"),
+        ("Bandicam", "Bandicam"), ("bandicam", "Bandicam"), ("OBS", "OBS Studio"),
+        ("OBSStudio", "OBS Studio"), ("obs", "OBS"), ("ScreenRecorder", "屏幕录制"),
+        ("XSplit", "XSplit"), ("Dxtory", "Dxtory"), ("Fraps", "Fraps"),
+        ("fraps", "Fraps"), ("VLCPlayer", "VLC"), ("Videolan", "VideoLAN"),
+        ("Kodi", "Kodi"), ("kodi", "Kodi"), ("Plex", "Plex"),
+        ("Emby", "Emby"), ("Jellyfin", "Jellyfin"), ("PowerDVD", "PowerDVD"),
+        ("TotalMedia", "TotalMedia"), ("WinDVD", "WinDVD"), ("GOMPlayer", "GOM Player"),
+        ("GOM", "GOM Player"), ("Shotcut", "Shotcut"), ("shotcut", "Shotcut"),
+        ("OpenShot", "OpenShot"), ("openshot", "OpenShot"), ("DaVinciResolve", "DaVinci Resolve"),
+        ("DaVinci", "达芬奇"), ("Resolve", "达芬奇"), ("HitFilm", "HitFilm"),
+        ("Lightworks", "Lightworks"), ("Blender", "Blender"), ("blender", "Blender"),
+        ("Cinema4D", "Cinema 4D"), ("C4D", "Cinema 4D"), ("Maya", "Autodesk Maya"),
+        ("3dsMax", "3ds Max"), ("3DSMAX", "3ds Max"), ("Autodesk", "Autodesk"),
+        ("SketchUp", "SketchUp"), ("sketchup", "SketchUp"), ("ZBrush", "ZBrush"),
+        ("Rhino", "Rhino"), ("Rhino3D", "Rhino"), ("SolidWorks", "SolidWorks"),
+        # ===== 音频制作/播放 (50) =====
+        ("Audacity", "Audacity"), ("audacity", "Audacity"), ("Audition", "Adobe Audition"),
+        ("FLStudio", "FL Studio"), ("FLStudio20", "FL Studio"), ("Cubase", "Cubase"),
+        ("Nuendo", "Nuendo"), ("ProTools", "Pro Tools"), ("Protools", "Pro Tools"),
+        ("LogicProX", "Logic Pro X"), ("Ableton", "Ableton Live"), ("AbletonLive", "Ableton Live"),
+        ("Reason", "Reason"), ("StudioOne", "Studio One"), ("StudioOne5", "Studio One"),
+        ("Cakewalk", "Cakewalk"), ("Sonar", "Sonar"), ("Bitwig", "Bitwig Studio"),
+        ("Reaper", "REAPER"), ("reaper", "REAPER"), ("Musescore", "MuseScore"),
+        ("MuseScore", "MuseScore"), ("LMMS", "LMMS"), ("GarageBandWin", "GarageBand"),
+        ("CoolEdit", "Cool Edit Pro"), ("CoolEditPro", "Cool Edit Pro"), ("GoldWave", "GoldWave"),
+        ("Goldwave", "GoldWave"), ("WavePad", "WavePad"), ("SoundForge", "Sound Forge"),
+        ("Vegas", "Vegas Pro"), ("VegasPro", "Vegas Pro"), ("Camtasia", "Camtasia"),
+        ("camtasia", "Camtasia"), ("Snagit", "Snagit"), ("snagit", "Snagit"),
+        ("Bandicam", "Bandicam"), ("AudacityPortable", "Audacity"), ("NeroWaveEditor", "Nero WaveEditor"),
+        ("WaveLab", "WaveLab"), ("RX", "iZotope RX"), ("Ozone", "iZotope Ozone"),
+        ("iZotope", "iZotope"), ("Melodyne", "Melodyne"), ("AutoTune", "Auto-Tune"),
+        ("Vocaloid", "Vocaloid"), ("UTAU", "UTAU"), ("CeVIO", "CeVIO"),
+        ("Synthesia", "Synthesia"), ("PianoTeq", "PianoTeq"), ("Podium", "Podium"),
+        # ===== 图片处理/设计 (70) =====
+        ("美图秀秀", "美图秀秀"), ("Meitu", "美图秀秀"), ("MeituXiuXiu", "美图秀秀"),
+        ("美图看看", "美图看看"), ("美拍", "美拍"), ("美图秀秀批处理", "美图秀秀"),
+        ("光影魔术手", "光影魔术手"), ("NeoImaging", "光影魔术手"), ("可牛影像", "可牛影像"),
+        ("Kenuo", "可牛影像"), ("美图相机", "美图相机"), ("美颜相机", "美颜相机"),
+        ("轻颜相机", "轻颜相机"), ("醒图", "醒图"), ("醒图App", "醒图"),
+        ("Snapseed", "Snapseed"), ("snapseed", "Snapseed"), ("VSCO", "VSCO"),
+        ("vsco", "VSCO"), ("PicsArt", "PicsArt"), ("picsart", "PicsArt"),
+        ("Canva", "Canva"), ("canva", "Canva"), ("Figma", "Figma"),
+        ("figma", "Figma"), ("Sketch", "Sketch"), ("Affinity", "Affinity"),
+        ("AffinityPhoto", "Affinity Photo"), ("AffinityDesigner", "Affinity Designer"), ("AffinityPublisher", "Affinity Publisher"),
+        ("CorelDRAW", "CorelDRAW"), ("CorelDraw", "CorelDRAW"), ("coreldraw", "CorelDRAW"),
+        ("CorelPainter", "Corel Painter"), ("CorelPaintShop", "PaintShop Pro"), ("PhotoImpact", "PhotoImpact"),
+        ("GIMP", "GIMP"), ("gimp", "GIMP"), ("Inkscape", "Inkscape"),
+        ("inkscape", "Inkscape"), ("Krita", "Krita"), ("krita", "Krita"),
+        ("Paint.NET", "Paint.NET"), ("PaintDotNet", "Paint.NET"), ("paint.net", "Paint.NET"),
+        ("Photopea", "Photopea"), ("Pixelmator", "Pixelmator"), ("PixelmatorPro", "Pixelmator Pro"),
+        ("Darktable", "darktable"), ("darktable", "darktable"), ("RawTherapee", "RawTherapee"),
+        ("digiKam", "digiKam"), ("Luminar", "Luminar"), ("LuminarAI", "Luminar AI"),
+        ("ON1", "ON1 Photo"), ("DxO", "DxO PhotoLab"), ("DxOPhotolab", "DxO PhotoLab"),
+        ("CaptureOne", "Capture One"), ("CaptureOnePro", "Capture One"), ("NikonNX", "Nikon NX"),
+        ("CanonDPP", "Canon Digital Photo Professional"), ("SonyImaging", "Sony Imaging"),
+        ("Picasa", "Picasa"), ("picasa", "Picasa"), ("HelloFoto", "HelloFoto"),
+        ("秒剪", "秒剪"), ("Lens", "Lens"), ("Thumbnails", "Thumbnails"),
+        # ===== 办公效率 (60) =====
+        ("WPS", "WPS Office"), ("wps", "WPS Office"), ("WPSOffice", "WPS Office"),
+        ("WPS表格", "WPS表格"), ("WPS文字", "WPS文字"), ("WPS演示", "WPS演示"),
+        ("WPSPDF", "WPS PDF"), ("金山文档", "金山文档"), ("金山办公", "金山办公"),
+        ("Kingsoft", "金山"), ("KingsoftOffice", "金山办公"), ("ET", "WPS表格"),
+        ("XLSX", "WPS表格"), ("PDFXEdit", "PDF-XChange Editor"), ("PDFXChange", "PDF-XChange"),
+        ("PDFCreator", "PDFCreator"), ("PDFFactory", "PDFfactory"), ("Foxit", "福昕PDF"),
+        ("FoxitReader", "福昕阅读器"), ("福昕", "福昕"), ("福昕阅读器", "福昕阅读器"),
+        ("福昕PDF编辑器", "福昕PDF编辑器"), ("SumatraPDF", "SumatraPDF"), ("sumatrapdf", "SumatraPDF"),
+        ("PDFelement", "万兴PDF"), ("万兴PDF", "万兴PDF"), ("WondersharePDF", "万兴PDF"),
+        ("NitroPDF", "Nitro PDF"), ("NitroPro", "Nitro Pro"), ("SodaPDF", "Soda PDF"),
+        ("Bluebeam", "Bluebeam Revu"), ("PDF24", "PDF24"), ("PDF24Creator", "PDF24 Creator"),
+        ("AdobeAcrobatDC", "Acrobat DC"), ("EasyPDF", "EasyPDF"), ("PDFShuffler", "PDF Shuffler"),
+        ("Notion", "Notion"), ("notion", "Notion"), ("Obsidian", "Obsidian"),
+        ("obsidian", "Obsidian"), ("Typora", "Typora"), ("typora", "Typora"),
+        ("MarkdownPad", "MarkdownPad"), ("MarkText", "Mark Text"), ("Joplin", "Joplin"),
+        ("joplin", "Joplin"), ("RoamResearch", "Roam Research"), ("Logseq", "Logseq"),
+        ("语雀", "语雀"), ("Yuque", "语雀"), ("飞书", "飞书"),
+        ("Feishu", "飞书"), ("Lark", "Lark"), ("钉钉", "钉钉"),
+        ("DingTalk", "钉钉"), ("dingtalk", "钉钉"), ("企业微信", "企业微信"),
+        ("WeCom", "企业微信"), ("Wework", "企业微信"), ("TIM", "TIM"),
+        ("tim", "TIM"), ("Slack", "Slack"), ("slack", "Slack"),
+        ("Discord", "Discord"), ("discord", "Discord"), ("Telegram", "Telegram"),
+        ("telegram", "Telegram"), ("Signal", "Signal"), ("WhatsApp", "WhatsApp"),
+        # ===== 下载工具 (40) =====
+        ("IDMan", "Internet Download Manager"), ("IDM", "Internet Download Manager"),
+        ("InternetDownloadManager", "Internet Download Manager"), ("迅雷下载", "迅雷"),
+        ("迅雷看看", "迅雷看看"), ("旋风下载", "QQ旋风"), ("QQDownload", "QQ旋风"),
+        ("ThunderNetwork", "迅雷"), ("Xunlei7", "迅雷7"), ("Xunlei8", "迅雷8"),
+        ("ThunderMini", "迅雷精简版"), ("迅雷极速版", "迅雷极速版"), ("高速下载", "迅雷"),
+        ("FDM", "Free Download Manager"), ("FreeDownloadManager", "Free Download Manager"),
+        ("EagleGet", "EagleGet"), ("OrbitDownloader", "Orbit"), ("Orbit", "Orbit"),
+        ("NetTransport", "网络传送带"), ("FlashGet", "快车"), ("快车", "快车"),
+        ("Jijian", "极简下载"), ("Persepolis", "Persepolis"), ("aria2", "aria2"),
+        ("Aria2", "aria2"), ("Motrix", "Motrix"), ("motrix", "Motrix"),
+        ("uGet", "uGet"), ("XDM", "Xtreme Download Manager"), ("XtremeDownload", "Xtreme Download Manager"),
+        ("JDownloader", "JDownloader"), ("jdownloader", "JDownloader"), ("BitComet", "BitComet"),
+        ("bitcomet", "BitComet"), ("qBittorrent", "qBittorrent"), ("qbittorrent", "qBittorrent"),
+        ("uTorrent", "uTorrent"), ("utorrent", "uTorrent"), ("Transmission", "Transmission"),
+        ("transmission", "Transmission"), ("Deluge", "Deluge"), ("Tixati", "Tixati"),
+        ("FDM5", "Free Download Manager"), ("觅影", "觅影下载器"),
+        # ===== 社交/即时通讯 (45) =====
+        ("WeChat", "微信"), ("wechat", "微信"), ("Weixin", "微信"),
+        ("微信", "微信"), ("WeChatWork", "企业微信"), ("QQ", "QQ"),
+        ("qq", "QQ"), ("QQProtect", "QQ安全防护"), ("QQExternal", "QQ"),
+        ("腾讯QQ", "QQ"), ("轻聊版QQ", "QQ轻聊版"), ("TIM2", "TIM"),
+        ("MSN", "MSN"), ("msn", "MSN"), ("Skype", "Skype"),
+        ("skype", "Skype"), ("SkypeForWindows", "Skype"), ("ICQ", "ICQ"),
+        ("icq", "ICQ"), ("YahooMessenger", "雅虎通"), ("雅虎通", "雅虎通"),
+        ("AIM", "AIM"), ("飞信", "飞信"), ("Fetion", "飞信"),
+        ("飞鸽传书", "飞鸽传书"), ("Feige", "飞鸽传书"), ("YY语音", "YY语音"),
+        ("YY", "YY"), ("多玩YY", "YY"), ("TT语音", "TT语音"),
+        ("TT语音平台", "TT语音"), ("歪歪语音", "YY语音"), ("映客", "映客直播"),
+        ("花椒直播", "花椒直播"), ("一直播", "一直播"), ("斗鱼", "斗鱼直播"),
+        ("Douyu", "斗鱼"), ("虎牙", "虎牙直播"), ("Huya", "虎牙"),
+        ("B站直播", "哔哩哔哩直播"), ("战旗TV", "战旗"), ("熊猫TV", "熊猫直播"),
+        ("龙珠直播", "龙珠直播"), ("触手TV", "触手直播"), ("KK直播", "KK直播"),
+        ("陌陌", "陌陌"), ("Momo", "陌陌"), ("Soul", "Soul"),
+        ("soul", "Soul"), ("探探", "探探"), ("积目", "积目"),
+        # ===== 电商/购物 (45) =====
+        ("淘宝", "淘宝"), ("Taobao", "淘宝"), ("天猫", "天猫"),
+        ("Tmall", "天猫"), ("京东", "京东"), ("JD", "京东"),
+        ("Jingdong", "京东"), ("拼多多", "拼多多"), ("Pinduoduo", "拼多多"),
+        ("PDD", "拼多多"), ("唯品会", "唯品会"), ("Vipshop", "唯品会"),
+        ("苏宁易购", "苏宁易购"), ("Suning", "苏宁"), ("国美", "国美"),
+        ("国美在线", "国美在线"), ("闲鱼", "闲鱼"), ("Xianyu", "闲鱼"),
+        ("转转", "转转"), ("孔夫子旧书网", "孔夫子"), ("当当", "当当"),
+        ("dangdang", "当当"), ("1号店", "1号店"), ("Yihaodian", "1号店"),
+        ("网易严选", "网易严选"), ("严选", "网易严选"), ("网易考拉", "网易考拉"),
+        ("考拉海购", "考拉海购"), ("蘑菇街", "蘑菇街"), ("美丽说", "美丽说"),
+        ("聚美优品", "聚美优品"), ("小红书购物", "小红书"), ("什么值得买", "什么值得买"),
+        ("smzdm", "什么值得买"), ("值得买", "什么值得买"), ("Shopee", "Shopee"),
+        ("Lazada", "Lazada"), ("Amazon", "亚马逊"), ("AmazonShopping", "亚马逊"),
+        ("eBay", "eBay"), ("ebay", "eBay"), ("Wish", "Wish"),
+        ("AliExpress", "速卖通"), ("速卖通", "速卖通"), ("跨境通", "跨境通"),
+        # ===== 金融/证券/银行 (50) =====
+        ("支付宝", "支付宝"), ("Alipay", "支付宝"), ("支付宝安全控件", "支付宝"),
+        ("微信支付", "微信支付"), ("招商银行", "招商银行"), ("招行", "招商银行"),
+        ("CMB", "招商银行"), ("工商银行", "工商银行"), ("ICBC", "工商银行"),
+        ("中国银行", "中国银行"), ("BOC", "中国银行"), ("建设银行", "建设银行"),
+        ("CCB", "建设银行"), ("农业银行", "农业银行"), ("ABC", "农业银行"),
+        ("交通银行", "交通银行"), ("Bocom", "交通银行"), ("邮储银行", "邮储银行"),
+        ("民生银行", "民生银行"), ("浦发银行", "浦发银行"), ("兴业银行", "兴业银行"),
+        ("中信银行", "中信银行"), ("光大银行", "光大银行"), ("平安银行", "平安银行"),
+        ("同花顺", "同花顺"), ("THS", "同花顺"), ("东方财富", "东方财富"),
+        ("Eastmoney", "东方财富"), ("大智慧", "大智慧"), ("GWDX", "大智慧"),
+        ("通达信", "通达信"), ("Tdx", "通达信"), ("华泰证券", "华泰证券"),
+        ("广发证券", "广发证券"), ("国泰君安", "国泰君安"), ("海通证券", "海通证券"),
+        ("招商证券", "招商证券"), ("银河证券", "银河证券"), ("申万宏源", "申万宏源"),
+        ("中信证券", "中信证券"), ("中金公司", "中金公司"), ("富途牛牛", "富途牛牛"),
+        ("Futu", "富途牛牛"), ("老虎证券", "老虎证券"), ("雪球", "雪球"),
+        ("Xueqiu", "雪球"), ("蛋卷基金", "蛋卷基金"), ("天天基金", "天天基金"),
+        ("蚂蚁财富", "蚂蚁财富"), ("京东金融", "京东金融"), ("度小满", "度小满金融"),
+        # ===== 教育/学习 (55) =====
+        ("网易有道词典", "有道词典"), ("有道翻译", "有道翻译"), ("有道云笔记", "有道云笔记"),
+        ("百度翻译", "百度翻译"), ("百度文库", "百度文库"), ("百度网盘", "百度网盘"),
+        ("金山词霸", "金山词霸"), ("PowerWord", "金山词霸"), ("必应词典", "必应词典"),
+        ("欧路词典", "欧路词典"), ("Eudic", "欧路词典"), ("Mdict", "Mdict"),
+        ("GoldenDict", "GoldenDict"), ("Anki", "Anki"), ("anki", "Anki"),
+        ("Quizlet", "Quizlet"), ("Coursera", "Coursera"), ("edX", "edX"),
+        ("Udemy", "Udemy"), ("Duolingo", "多邻国"), ("多邻国", "多邻国"),
+        ("百词斩", "百词斩"), ("扇贝单词", "扇贝单词"), ("墨墨背单词", "墨墨背单词"),
+        ("不背单词", "不背单词"), ("知米背单词", "知米背单词"), ("沪江", "沪江"),
+        ("学而思", "学而思"), ("作业帮", "作业帮"), ("猿辅导", "猿辅导"),
+        ("掌门1对1", "掌门1对1"), ("VIPKID", "VIPKID"), ("流利说", "英语流利说"),
+        ("英语流利说", "英语流利说"), ("可可英语", "可可英语"), ("喜马拉雅", "喜马拉雅"),
+        ("Ximalaya", "喜马拉雅"), ("蜻蜓FM", "蜻蜓FM"), ("荔枝FM", "荔枝FM"),
+        ("得到", "得到"), ("知乎大学", "知乎"), ("中国大学MOOC", "中国大学MOOC"),
+        ("学堂在线", "学堂在线"), ("知网", "知网"), ("CNKI", "知网"),
+        ("万方数据", "万方数据"), ("维普", "维普"), ("中国知网", "知网"),
+        ("谷歌学术", "谷歌学术"), ("GoogleScholar", "谷歌学术"), ("Zotero", "Zotero"),
+        ("zotero", "Zotero"), ("EndNote", "EndNote"), ("endnote", "EndNote"),
+        ("NoteExpress", "NoteExpress"), ("Mendeley", "Mendeley"),
+        # ===== 出行/地图/生活 (45) =====
+        ("高德地图", "高德地图"), ("Amap", "高德地图"), ("AutoNavi", "高德地图"),
+        ("百度地图", "百度地图"), ("BaiduMap", "百度地图"), ("腾讯地图", "腾讯地图"),
+        ("TencentMap", "腾讯地图"), ("GoogleMap", "谷歌地图"), ("滴滴出行", "滴滴出行"),
+        ("Didi", "滴滴出行"), ("DiDi", "滴滴出行"), ("滴滴司机", "滴滴司机"),
+        ("曹操出行", "曹操出行"), ("T3出行", "T3出行"), ("首汽约车", "首汽约车"),
+        ("哈啰出行", "哈啰出行"), ("哈啰单车", "哈啰单车"), ("青桔单车", "青桔单车"),
+        ("美团", "美团"), ("Meituan", "美团"), ("美团外卖", "美团外卖"),
+        ("饿了么", "饿了么"), ("Eleme", "饿了么"), ("口碑", "口碑"),
+        ("大众点评", "大众点评"), ("Dianping", "大众点评"), ("携程旅行", "携程旅行"),
+        ("Ctrip", "携程"), ("去哪儿", "去哪儿"), ("Qunar", "去哪儿"),
+        ("飞猪", "飞猪"), ("Fliggy", "飞猪"), ("同程旅行", "同程旅行"),
+        ("途牛", "途牛"), ("马蜂窝", "马蜂窝"), ("Airbnb", "Airbnb"),
+        ("Booking", "Booking.com"), ("12306", "铁路12306"), ("铁路12306", "铁路12306"),
+        ("智行火车票", "智行火车票"), ("航旅纵横", "航旅纵横"), ("航班管家", "航班管家"),
+        ("顺丰速运", "顺丰速运"), ("SF", "顺丰"), ("圆通", "圆通快递"),
+        ("中通快递", "中通快递"), ("韵达", "韵达快递"), ("菜鸟裹裹", "菜鸟裹裹"),
+        # ===== 系统工具/优化 (60) =====
+        ("CCleaner", "CCleaner"), ("IObit", "IObit"), ("AdvancedSystemCare", "Advanced SystemCare"),
+        ("ASC", "Advanced SystemCare"), ("IObitUninstaller", "IObit Uninstaller"), ("Uninstaller", "卸载工具"),
+        ("RevoUninstaller", "Revo Uninstaller"), ("GeekUninstaller", "Geek Uninstaller"),
+        ("geek", "Geek"), ("TotalUninstaller", "Total Uninstaller"), ("YourUninstaller", "Your Uninstaller"),
+        ("魔方优化大师", "魔方优化大师"), ("魔方", "魔方优化大师"), ("优化大师", "Windows优化大师"),
+        ("Windows优化大师", "Windows优化大师"), ("鲁大师", "鲁大师"), ("Ludashi", "鲁大师"),
+        ("大师", "鲁大师"), ("驱动精灵", "驱动精灵"), ("DriverGenius", "驱动精灵"),
+        ("驱动人生", "驱动人生"), ("DriverLife", "驱动人生"), ("驱动总裁", "驱动总裁"),
+        ("360驱动大师", "360驱动大师"), ("驱动大师", "驱动大师"), ("腾讯驱动", "腾讯电脑管家驱动"),
+        ("显卡驱动", "显卡驱动"), ("NVIDIA", "NVIDIA"), ("nvidia", "NVIDIA"),
+        ("NVIDIA控制面板", "NVIDIA控制面板"), ("GeForce", "GeForce Experience"), ("GeForceExperience", "GeForce Experience"),
+        ("AMD", "AMD"), ("amd", "AMD"), ("AMDSoftware", "AMD Software"),
+        ("Adrenalin", "AMD Adrenalin"), ("IntelGraphics", "Intel 显卡"), ("Intel", "Intel"),
+        ("intel", "Intel"), ("IntelDriver", "Intel 驱动"), ("Razer", "雷蛇"),
+        ("RazerSynapse", "雷蛇驱动"), ("罗技", "罗技"), ("Logitech", "Logitech"),
+        ("LogitechGHub", "罗技 G HUB"), ("罗技驱动", "罗技"), ("赛睿", "赛睿"),
+        ("SteelSeries", "SteelSeries"), ("海盗船", "海盗船"), ("Corsair", "Corsair"),
+        ("外星人", "外星人"), ("Alienware", "Alienware"), ("华硕", "华硕"),
+        ("ASUS", "华硕"), ("微星", "微星"), ("MSI", "MSI"),
+        ("技嘉", "技嘉"), ("Gigabyte", "技嘉"), ("七彩虹", "七彩虹"),
+        ("影驰", "影驰"), ("索泰", "索泰"), ("映泰", "映泰"),
+        ("铭瑄", "铭瑄"), ("昂达", "昂达"), ("精粤", "精粤"),
+        # ===== 硬件检测/监控 (35) =====
+        ("HWiNFO", "HWiNFO"), ("hwinfo", "HWiNFO"), ("CPU-Z", "CPU-Z"),
+        ("cpuz", "CPU-Z"), ("CPUZ", "CPU-Z"), ("GPU-Z", "GPU-Z"),
+        ("gpuz", "GPU-Z"), ("GPUZ", "GPU-Z"), ("AIDA64", "AIDA64"),
+        ("aida64", "AIDA64"), ("EVEREST", "EVEREST"), ("Everest", "EVEREST"),
+        ("CoreTemp", "Core Temp"), ("CoreTemp64", "Core Temp"), ("HWMonitor", "HWMonitor"),
+        ("hwmonitor", "HWMonitor"), ("OpenHardwareMonitor", "OpenHardwareMonitor"), ("Speccy", "Speccy"),
+        ("speccy", "Speccy"), ("CrystalDiskInfo", "CrystalDiskInfo"), ("CrystalDiskMark", "CrystalDiskMark"),
+        ("CrystalDisk", "CrystalDisk"), ("SSD-Z", "SSD-Z"), ("DiskGenius", "DiskGenius"),
+        ("diskgenius", "DiskGenius"), ("傲梅分区助手", "傲梅分区助手"), ("AOMEI", "傲梅"),
+        ("AOMEIPartition", "傲梅分区助手"), ("分区助手", "分区助手"), ("MiniTool", "MiniTool"),
+        ("MiniToolPartition", "MiniTool 分区"), ("EaseUS", "易我"), ("易我分区大师", "易我分区大师"),
+        ("WizTree", "WizTree"), ("TreeSize", "TreeSize"), ("SpaceSniffer", "SpaceSniffer"),
+        ("WinDirStat", "WinDirStat"), ("FolderSize", "FolderSize"), ("BeyondCompare", "Beyond Compare"),
+        # ===== 网络工具/代理 (45) =====
+        ("Wireshark", "Wireshark"), ("wireshark", "Wireshark"), ("Ethereal", "Ethereal"),
+        ("Fiddler", "Fiddler"), ("fiddler", "Fiddler"), ("Charles", "Charles"),
+        ("charles", "Charles"), ("BurpSuite", "Burp Suite"), ("burp", "Burp Suite"),
+        ("Nmap", "Nmap"), ("nmap", "Nmap"), ("Zenmap", "Zenmap"),
+        ("Netcat", "Netcat"), ("nc", "Netcat"), ("Tcpdump", "tcpdump"),
+        ("tcpdump", "tcpdump"), ("Ping", "Ping"), ("ping", "Ping"),
+        ("Traceroute", "Traceroute"), ("tracert", "Tracert"), ("Netstat", "Netstat"),
+        ("netstat", "Netstat"), ("ipconfig", "Ipconfig"), ("Nslookup", "Nslookup"),
+        ("nslookup", "Nslookup"), ("Speedtest", "Speedtest"), ("SpeedtestByOokla", "Speedtest"),
+        ("Ookla", "Speedtest"), ("iperf", "iperf"), ("Iperf", "iperf"),
+        ("MTR", "MTR"), ("WinMTR", "WinMTR"), ("PuTTY", "PuTTY"),
+        ("putty", "PuTTY"), ("KiTTY", "KiTTY"), ("SecureCRT", "SecureCRT"),
+        ("SecureFX", "SecureFX"), ("Xshell", "Xshell"), ("xshell", "Xshell"),
+        ("Xftp", "Xftp"), ("xftp", "Xftp"), ("FinalShell", "FinalShell"),
+        ("finalshell", "FinalShell"), ("MobaXterm", "MobaXterm"), ("mobaxterm", "MobaXterm"),
+        ("Termius", "Termius"), ("Bitvise", "Bitvise SSH"), ("WinSCP", "WinSCP"),
+        ("winscp", "WinSCP"), ("FileZilla", "FileZilla"), ("filezilla", "FileZilla"),
+        ("Clash", "Clash"), ("clash", "Clash"), ("ClashForWindows", "Clash for Windows"),
+        ("V2Ray", "V2Ray"), ("v2ray", "V2Ray"), ("v2rayN", "v2rayN"),
+        ("Shadowsocks", "Shadowsocks"), ("shadowsocks", "Shadowsocks"), ("SSR", "ShadowsocksR"),
+        # ===== 游戏 (70) =====
+        ("原神", "原神"), ("Genshin", "原神"), ("GenshinImpact", "原神"),
+        ("崩坏3", "崩坏3"), ("崩坏星穹铁道", "崩坏星穹铁道"), ("星穹铁道", "崩坏星穹铁道"),
+        ("HonkaiStarRail", "崩坏星穹铁道"), ("崩坏学园2", "崩坏学园2"), ("绝区零", "绝区零"),
+        ("ZenlessZoneZero", "绝区零"), ("王者荣耀", "王者荣耀"), ("HonorOfKings", "王者荣耀"),
+        ("和平精英", "和平精英"), ("PUBG", "绝地求生"), ("绝地求生", "绝地求生"),
+        ("PUBGM", "和平精英"), ("英雄联盟", "英雄联盟"), ("LOL", "英雄联盟"),
+        ("LeagueOfLegends", "英雄联盟"), ("云顶之弈", "云顶之弈"), ("TFT", "云顶之弈"),
+        ("穿越火线", "穿越火线"), ("CF", "穿越火线"), ("CSGO", "CS:GO"),
+        ("CS2", "CS2"), ("反恐精英", "反恐精英"), ("DOTA2", "DOTA2"),
+        ("Dota2", "DOTA2"), ("刀塔2", "DOTA2"), ("守望先锋", "守望先锋"),
+        ("Overwatch", "守望先锋"), ("炉石传说", "炉石传说"), ("Hearthstone", "炉石传说"),
+        ("魔兽世界", "魔兽世界"), ("WorldOfWarcraft", "魔兽世界"), ("WOW", "魔兽世界"),
+        ("星际争霸", "星际争霸"), ("StarCraft", "星际争霸"), ("暗黑破坏神", "暗黑破坏神"),
+        ("Diablo", "暗黑破坏神"), ("暗黑4", "暗黑破坏神4"), ("使命召唤", "使命召唤"),
+        ("CallOfDuty", "使命召唤"), ("COD", "使命召唤"), ("战地", "战地"),
+        ("Battlefield", "战地"), ("APEX", "Apex英雄"), ("ApexLegends", "Apex英雄"),
+        ("Apex英雄", "Apex英雄"), ("永劫无间", "永劫无间"), ("Naraka", "永劫无间"),
+        ("金铲铲之战", "金铲铲之战"), ("金铲铲", "金铲铲之战"), ("三国杀", "三国杀"),
+        ("三国志", "三国志"), ("真三国无双", "真三国无双"), ("仙剑奇侠传", "仙剑奇侠传"),
+        ("轩辕剑", "轩辕剑"), ("古剑奇谭", "古剑奇谭"), ("剑网3", "剑网3"),
+        ("天涯明月刀", "天涯明月刀"), ("天刀", "天涯明月刀"), ("逆水寒", "逆水寒"),
+        ("梦幻西游", "梦幻西游"), ("梦幻", "梦幻西游"), ("大话西游", "大话西游"),
+        ("问道", "问道"), ("征途", "征途"), ("传奇", "传奇"),
+        ("热血传奇", "热血传奇"), ("传奇世界", "传奇世界"), ("奇迹MU", "奇迹MU"),
+        ("诛仙", "诛仙"), ("完美世界", "完美世界"), ("天龙八部", "天龙八部"),
+        ("龙之谷", "龙之谷"), ("地下城", "地下城与勇士"), ("DNF地下城", "地下城与勇士"),
+        ("QQ飞车", "QQ飞车"), ("飞车", "QQ飞车"), ("QQ炫舞", "QQ炫舞"),
+        ("炫舞", "QQ炫舞"), ("QQ堂", "QQ堂"), ("泡泡堂", "泡泡堂"),
+        ("跑跑卡丁车", "跑跑卡丁车"), ("卡丁车", "跑跑卡丁车"), ("实况足球", "实况足球"),
+        ("FIFA", "FIFA"), ("NBA2K", "NBA 2K"), ("NBA2KOnline", "NBA2KOL"),
+        ("极品飞车", "极品飞车"), ("NeedForSpeed", "极品飞车"), ("GTA", "GTA"),
+        ("GrandTheftAuto", "GTA"), ("荒野大镖客", "荒野大镖客"), ("RedDead", "荒野大镖客"),
+        ("赛博朋克2077", "赛博朋克2077"), ("Cyberpunk", "赛博朋克2077"), ("艾尔登法环", "艾尔登法环"),
+        ("EldenRing", "艾尔登法环"), ("塞尔达", "塞尔达传说"), ("超级玛丽", "超级玛丽"),
+        ("魂斗罗", "魂斗罗"), ("街霸", "街头霸王"), ("拳皇", "拳皇"),
+        ("拳皇97", "拳皇97"), ("模拟人生", "模拟人生"), ("Sims", "模拟人生"),
+        ("我的世界", "我的世界"), ("Minecraft", "我的世界"), ("MC", "我的世界"),
+        # ===== 视频会议/直播 (35) =====
+        ("腾讯会议", "腾讯会议"), ("TencentMeeting", "腾讯会议"), ("Wemeet", "腾讯会议"),
+        ("Zoom", "Zoom"), ("zoom", "Zoom"), ("ZoomMeeting", "Zoom"),
+        ("钉钉会议", "钉钉会议"), ("飞书会议", "飞书会议"), ("企业微信会议", "企业微信会议"),
+        ("Webex", "Webex"), ("CiscoWebex", "Webex"), ("WebexMeetings", "Webex"),
+        ("GoToMeeting", "GoToMeeting"), ("GotoMeeting", "GoToMeeting"), ("JoinMe", "join.me"),
+        ("AnyMeeting", "AnyMeeting"), ("BlueJeans", "BlueJeans"), ("Lifesize", "Lifesize"),
+        ("StarLeaf", "StarLeaf"), ("华为云会议", "华为云会议"), ("华为Welink", "华为 Welink"),
+        ("Welink", "华为 Welink"), ("小鱼易连", "小鱼易连"), ("好视通", "好视通"),
+        ("随锐瞩目", "瞩目"), ("瞩目", "瞩目"), ("会畅", "会畅云会议"),
+        ("全时云会议", "全时云会议"), ("中目", "中目"), ("微吼", "微吼直播"),
+        ("微吼直播", "微吼"), ("保利威", "保利威"), ("目睹", "目睹直播"),
+        ("B站直播姬", "哔哩哔哩直播姬"), ("直播姬", "直播姬"), ("OBS直播", "OBS Studio"),
+        # ===== 其他工具/杂项 (60) =====
+        ("Everything", "Everything"), ("everything", "Everything"), ("Listary", "Listary"),
+        ("listary", "Listary"), ("Wox", "Wox"), ("wox", "Wox"),
+        ("uTools", "uTools"), ("utools", "uTools"), ("火柴", "火柴"),
+        ("火柴启动器", "火柴"), ("Quicker", "Quicker"), ("quicker", "Quicker"),
+        ("火萤酱", "火萤酱"), ("CLaunch", "CLaunch"), ("Rolan", "Rolan"),
+        ("TranslucentTB", "TranslucentTB"), ("TaskbarX", "TaskbarX"), ("Start11", "Start11"),
+        ("StartAllBack", "StartAllBack"), ("StartAllBackX", "StartAllBack"), ("OpenShell", "Open-Shell"),
+        ("ClassicShell", "Classic Shell"), ("Rainmeter", "Rainmeter"), ("rainmeter", "Rainmeter"),
+        ("WallpaperEngine", "Wallpaper Engine"), ("Wallpaper", "Wallpaper Engine"), ("LiveWallpaper", "动态壁纸"),
+        ("动态壁纸", "动态壁纸"), ("ScreenSaver", "屏幕保护"), ("iScreen", "iScreen截图"),
+        ("Snipaste", "Snipaste"), ("snipaste", "Snipaste"), ("PixPin", "PixPin"),
+        ("pixpin", "PixPin"), ("FSCapture", "FastStone Capture"), ("FSC", "FastStone Capture"),
+        ("WeChatCapture", "微信截图"), ("QQ截图", "QQ截图"), ("ScreenToGif", "ScreenToGif"),
+        ("screentogif", "ScreenToGif"), ("GifCam", "GifCam"), ("LICEcap", "LICEcap"),
+        ("licecap", "LICEcap"), ("Ocam", "oCam"), ("ocam", "oCam"),
+        ("Bandicam", "Bandicam"), ("EV录屏", "EV录屏"), ("EVcapture", "EV录屏"),
+        ("爱剪辑", "爱剪辑"), ("快剪辑", "快剪辑"), ("会声会影", "会声会影"),
+        ("CorelVideoStudio", "会声会影"), ("VegasPro", "Vegas Pro"), ("绘声绘影", "会声会影"),
+        ("剪映专业版", "剪映专业版"), ("必剪", "必剪"), ("Bcut", "必剪"),
+        ("秒剪", "秒剪"), ("万兴喵影", "万兴喵影"), ("喵影工厂", "万兴喵影"),
+        ("蜜蜂剪辑", "蜜蜂剪辑"), ("PinnacleStudio", "Pinnacle Studio"), ("CyberLink", "讯连科技"),
+        ("PowerDirector", "威力导演"), ("威力导演", "威力导演"), ("VideoStudio", "会声会影"),
+        # ===== 专业软件 (60) =====
+        ("ANSYS", "ANSYS"), ("ansys", "ANSYS"), ("AnsysWorkbench", "ANSYS Workbench"),
+        ("COMSOL", "COMSOL"), ("comsol", "COMSOL"), ("Abaqus", "Abaqus"),
+        ("abaqus", "Abaqus"), ("LS-DYNA", "LS-DYNA"), ("LSDYNA", "LS-DYNA"),
+        ("HyperMesh", "HyperMesh"), ("Altair", "Altair"), ("Adams", "Adams"),
+        ("Simulink", "Simulink"), ("simulink", "Simulink"), ("SimulinkModel", "Simulink"),
+        ("CATIA", "CATIA"), ("catia", "CATIA"), ("SolidEdge", "Solid Edge"),
+        ("Creo", "PTC Creo"), ("creo", "PTC Creo"), ("ProENGINEER", "Pro/ENGINEER"),
+        ("ProE", "Pro/ENGINEER"), ("UG", "UG NX"), ("NX", "UG NX"),
+        ("Unigraphics", "UG NX"), ("Inventor", "Autodesk Inventor"), ("autodesk inventor", "Autodesk Inventor"),
+        ("Fusion360", "Fusion 360"), ("Fusion360App", "Fusion 360"), ("AutoCAD", "AutoCAD"),
+        ("autocad", "AutoCAD"), ("AutoCADLT", "AutoCAD LT"), ("Cadence", "Cadence"),
+        ("CadenceOrCAD", "OrCAD"), ("OrCAD", "OrCAD"), ("PADS", "PADS"),
+        ("Allegro", "Allegro"), ("PCB", "PCB设计"), ("Gerber", "Gerber"),
+        ("FreeCAD", "FreeCAD"), ("freecad", "FreeCAD"), ("LibreCAD", "LibreCAD"),
+        ("OpenSCAD", "OpenSCAD"), ("TinkerCAD", "Tinkercad"), ("Blender3D", "Blender"),
+        ("Houdini", "Houdini"), ("houdini", "Houdini"), ("Nuke", "Nuke"),
+        ("nuke", "Nuke"), ("FusionStudio", "Blackmagic Fusion"), ("Blackmagic", "Blackmagic"),
+        ("DaVinciResolveStudio", "DaVinci Resolve Studio"), ("ResolveStudio", "达芬奇"),
+        ("V-Ray", "V-Ray"), ("VRay", "V-Ray"), ("Corona", "Corona Renderer"),
+        ("Octane", "OctaneRender"), ("Lumion", "Lumion"), ("lumion", "Lumion"),
+        ("Enscape", "Enscape"), ("enscape", "Enscape"), ("Twinmotion", "Twinmotion"),
+        ("TwinmotionApp", "Twinmotion"), ("Rhino7", "Rhino 7"), ("Grasshopper", "Grasshopper"),
+        # ===== 云盘/同步/备份 (40) =====
+        ("OneDrive", "OneDrive"), ("onedrive", "OneDrive"), ("OneDriveSetup", "OneDrive"),
+        ("Dropbox", "Dropbox"), ("dropbox", "Dropbox"), ("DropboxSync", "Dropbox"),
+        ("Mega", "MEGA"), ("mega", "MEGA"), ("MEGAcloud", "MEGA"),
+        ("Box", "Box"), ("box", "Box"), ("BoxSync", "Box Sync"),
+        ("pCloud", "pCloud"), ("pcloud", "pCloud"), ("Sync", "Sync.com"),
+        ("Tresorit", "Tresorit"), ("SpiderOak", "SpiderOak"), ("Nextcloud", "Nextcloud"),
+        ("nextcloud", "Nextcloud"), ("ownCloud", "ownCloud"), ("Seafile", "Seafile"),
+        ("seafile", "Seafile"), ("坚果云", "坚果云"), ("Nutstore", "坚果云"),
+        ("奶牛快传", "奶牛快传"), ("奶牛云", "奶牛快传"), ("文叔叔", "文叔叔"),
+        ("蓝奏云", "蓝奏云"), ("蓝奏", "蓝奏云"), ("Lanzou", "蓝奏云"),
+        ("城通网盘", "城通网盘"), ("城通", "城通网盘"), ("亿方云", "亿方云"),
+        ("比特云", "比特云"), ("360云盘", "360云盘"), ("360云", "360云盘"),
+        ("腾讯微云", "腾讯微云"), ("微云", "腾讯微云"), ("Weiyun", "腾讯微云"),
+        ("百度企业网盘", "百度企业网盘"), ("如流", "如流"), ("金山快盘", "金山快盘"),
+        ("快盘", "金山快盘"), ("DropboxPaper", "Dropbox Paper"),
+        # ===== 游戏模拟器 (30) =====
+        ("RetroArch", "RetroArch"), ("retroarch", "RetroArch"), ("Dolphin", "Dolphin模拟器"),
+        ("dolphin", "Dolphin模拟器"), ("PCSX2", "PCSX2"), ("pcsx2", "PCSX2"),
+        ("PPSSPP", "PPSSPP"), ("ppsspp", "PPSSPP"), ("Citra", "Citra"),
+        ("citra", "Citra"), ("Cemu", "Cemu"), ("cemu", "Cemu"),
+        ("Yuzu", "Yuzu"), ("yuzu", "Yuzu"), ("Ryujinx", "Ryujinx"),
+        ("ryujinx", "Ryujinx"), ("Xenia", "Xenia"), ("xenia", "Xenia"),
+        ("RPCS3", "RPCS3"), ("rpcs3", "RPCS3"), ("MAME", "MAME"),
+        ("mame", "MAME"), ("ePSXe", "ePSXe"), ("epsxe", "ePSXe"),
+        ("VBA", "VisualBoyAdvance"), ("VisualBoyAdvance", "VisualBoyAdvance"), ("mGBA", "mGBA"),
+        ("mgba", "mGBA"), ("NoGBA", "No$GBA"), ("Project64", "Project64"),
+        # ===== 办公套件其他 (30) =====
+        ("LibreOffice", "LibreOffice"), ("libreoffice", "LibreOffice"), ("LibreOfficeWriter", "LibreOffice Writer"),
+        ("LibreOfficeCalc", "LibreOffice Calc"), ("LibreOfficeImpress", "LibreOffice Impress"), ("OpenOffice", "Apache OpenOffice"),
+        ("openoffice", "OpenOffice"), ("StarOffice", "StarOffice"), ("SoftMaker", "SoftMaker Office"),
+        ("SoftMakerOffice", "SoftMaker Office"), ("FreeOffice", "FreeOffice"), ("OnlyOffice", "ONLYOFFICE"),
+        ("ONLYOFFICE", "ONLYOFFICE"), ("onlyoffice", "ONLYOFFICE"), ("永中Office", "永中Office"),
+        ("永中", "永中Office"), ("水中Office", "水中Office"), ("RedOffice", "RedOffice"),
+        ("中标普华", "中标普华"), ("中标Office", "中标Office"), ("金山WPS国际版", "WPS国际版"),
+        ("WPS国际版", "WPS国际版"), ("PolarisOffice", "Polaris Office"), ("HancomOffice", "Hancom Office"),
+        ("Hancom", "Hancom"), ("ThinkFree", "ThinkFree Office"), ("Roxio", "Roxio"),
+        ("Zoho", "Zoho"), ("zoho", "Zoho"), ("ZohoDocs", "Zoho Docs"),
+        # ===== 其他/备份软件 (40) =====
+        ("EaseUSData", "易我数据恢复"), ("Recuva", "Recuva"), ("recuva", "Recuva"),
+        ("DiskDigger", "DiskDigger"), ("PhotoRec", "PhotoRec"), ("TestDisk", "TestDisk"),
+        ("testdisk", "TestDisk"), ("R-Studio", "R-Studio"), ("RStudioData", "R-Studio"),
+        ("DMDE", "DMDE"), ("dmde", "DMDE"), ("WinHex", "WinHex"),
+        ("winhex", "WinHex"), ("HxD", "HxD"), ("hxd", "HxD"),
+        ("UltraEdit64", "UltraEdit"), ("Notepad3", "Notepad3"), ("notepad3", "Notepad3"),
+        ("Notepad2", "Notepad2"), ("notepad2", "Notepad2"), ("CudaText", "CudaText"),
+        ("cudatext", "CudaText"), ("Vim", "Vim"), ("vim", "Vim"),
+        ("GVim", "GVim"), ("gvim", "GVim"), ("Neovim", "Neovim"),
+        ("neovim", "Neovim"), ("Emacs", "Emacs"), ("emacs", "Emacs"),
+        ("Spacemacs", "Spacemacs"), ("DoomEmacs", "Doom Emacs"), ("VSCodiumPortable", "VSCodium"),
+        ("TinyTask", "TinyTask"), ("AutoHotkey", "AutoHotkey"), ("autohotkey", "AutoHotkey"),
+        ("AHK", "AutoHotkey"), ("AutoIt", "AutoIt"), ("autoit", "AutoIt"),
+        ("PythonPortable", "Python"), ("WinPython", "WinPython"), ("PyCharmPortable", "PyCharm"),
+        ("NirCmd", "NirCmd"), ("nircmd", "NirCmd"), ("NirSoft", "NirSoft"),
+        # ===== 系统增强/优化补充 (40) =====
+        ("RAMMap", "RAMMap"), ("VMMap", "VMMap"), ("ProcessExplorer", "Process Explorer"),
+        ("ProcessExplorer64", "Process Explorer"), ("procexp", "Process Explorer"), ("Handle", "Handle"),
+        ("handle", "Handle"), ("Procmon", "Process Monitor"), ("procmon", "Process Monitor"),
+        ("Autoruns64", "Autoruns"), ("TaskManagerDeLuxe", "Task Manager DeLuxe"), ("ProcessLasso", "Process Lasso"),
+        ("processlasso", "Process Lasso"), ("SystemMechanic", "System Mechanic"), ("iObitAdvanced", "IObit Advanced"),
+        ("DriverBooster", "Driver Booster"), ("driverbooster", "Driver Booster"), ("SmartDefrag", "Smart Defrag"),
+        ("smartdefrag", "Smart Defrag"), ("IObitMalware", "IObit Malware Fighter"), ("MalwareFighter", "IObit Malware Fighter"),
+        ("Glarysoft", "Glarysoft"), ("GlaryUtilities", "Glary Utilities"), ("Auslogics", "Auslogics"),
+        ("AuslogicsDisk", "Auslogics Disk Defrag"), ("AuslogicsBoostSpeed", "Auslogics BoostSpeed"), ("AshampooWinOptimizer", "Ashampoo WinOptimizer"),
+        ("TuneUp", "TuneUp Utilities"), ("TuneUpUtilities", "TuneUp Utilities"), ("AVGPC", "AVG PC TuneUp"),
+        ("PCTuneUp", "PC TuneUp"), ("NortonUtilities", "Norton Utilities"), ("CCEnhancer", "CCEnhancer"),
+        ("WinUtilities", "WinUtilities"), ("SystemCare", "Advanced SystemCare"), ("StartupDelayer", "Startup Delayer"),
+        ("StartupManager", "启动项管理"), ("BootRacer", "BootRacer"), ("Soluto", "Soluto"),
+        ("ShutUp10", "ShutUp10"), ("O&OShutUp10", "O&O ShutUp10"), ("WPD", "WPD"),
+        ("PrivacyEraser", "Privacy Eraser"), ("BleachBit", "BleachBit"), ("bleachbit", "BleachBit"),
+        # ===== 开发者工具/脚本 (40) =====
+        ("NppExec", "NppExec"), ("PythonWin", "Python Win"), ("IDLE", "IDLE"),
+        ("idle", "IDLE"), ("Thonny", "Thonny"), ("thonny", "Thonny"),
+        ("MuEditor", "Mu Editor"), ("mu", "Mu Editor"), ("WingIDE", "Wing IDE"),
+        ("wingide", "Wing IDE"), ("EricPython", "Eric"), ("PyDev", "PyDev"),
+        ("VimGtk", "GVim"), ("SublimeMerge", "Sublime Merge"), ("SublimeText", "Sublime Text"),
+        ("sublime_text", "Sublime Text"), ("Atom", "Atom"), ("atom", "Atom"),
+        ("AtomEditor", "Atom"), ("Brackets", "Brackets"), ("brackets", "Brackets"),
+        ("LiteIDE", "LiteIDE"), ("LiteIDE", "LiteIDE"), ("GoIDE", "Go IDE"),
+        ("Zed", "Zed"), ("zed", "Zed"), ("Lapce", "Lapce"),
+        ("lapce", "Lapce"), ("CodeEdit", "CodeEdit"), ("BBEdit", "BBEdit"),
+        ("TextMate", "TextMate"), ("Coda", "Coda"), ("KomodoEdit", "Komodo Edit"),
+        ("komodo", "Komodo"), ("Geany", "Geany"), ("geany", "Geany"),
+        ("SciTE", "SciTE"), ("scite", "SciTE"), ("NotepadPlusPlus", "Notepad++"),
+        ("NotepadPlus", "Notepad++"), ("notepad_plus", "Notepad++"), ("npp", "Notepad++"),
+        ("JEdit", "jEdit"), ("jedit", "jEdit"), ("gedit", "gedit"),
+        ("gedit", "gedit"), ("KWrite", "KWrite"), ("Kate", "Kate"),
+        ("kate", "Kate"), ("TextEditor", "文本编辑器"), ("VimText", "Vim"),
+        # ===== 补充 (55) =====
+        ("SuperCopier", "SuperCopier"), ("TeraCopy", "TeraCopy"), ("teracopy", "TeraCopy"),
+        ("FastCopy", "FastCopy"), ("fastcopy", "FastCopy"), ("CopyHandler", "复制增强"),
+        ("TotalCommander", "Total Commander"), ("TotalCmd", "Total Commander"), ("totalcmd", "Total Commander"),
+        ("DoubleCommander", "Double Commander"), ("doublecmd", "Double Commander"), ("MultiCommander", "Multi Commander"),
+        ("FreeCommander", "FreeCommander"), ("Xplorer2", "xplorer²"), ("XYplorer", "XYplorer"),
+        ("xyplorer", "XYplorer"), ("Q-Dir", "Q-Dir"), ("Qdir", "Q-Dir"),
+        ("Files", "Files"), ("FilesApp", "Files"), ("OneCommander", "One Commander"),
+        ("onecommander", "One Commander"), ("Clover", "Clover资源管理器"), ("CloverExplorer", "Clover"),
+        ("QTTabBar", "QTTabBar"), ("qttabbar", "QTTabBar"), ("ExplorerPatcher", "ExplorerPatcher"),
+        ("explorerpatcher", "ExplorerPatcher"), ("Translucent", "TranslucentTB"), ("StartIsBack", "StartIsBack"),
+        ("startisback", "StartIsBack"), ("StartMenu8", "Start Menu 8"), ("7Stacks", "7Stacks"),
+        ("Fences", "Fences"), ("fences", "Fences"), ("DeskGo", "腾讯桌面整理"),
+        ("桌面整理", "腾讯桌面整理"), ("腾讯桌面", "腾讯桌面整理"), ("Moo0", "Moo0文件粉碎"),
+        ("文件粉碎", "文件粉碎"), ("Eraser", "Eraser"), ("eraser", "Eraser"),
+        ("SecureDelete", "安全删除"), ("CCleanerPortable", "CCleaner"), ("KCleaner", "KCleaner"),
+        ("DiskCleanup", "磁盘清理"), ("cleanmgr", "磁盘清理"), ("StorageSense", "存储感知"),
+        ("PiriformDefraggler", "Defraggler"), ("Defraggler", "Defraggler"), ("MyDefrag", "MyDefrag"),
+        ("DefragglerPortable", "Defraggler"), ("UltraDefrag", "UltraDefrag"), ("IObitDefrag", "IObit 磁盘碎片整理"),
+        ("Vopt", "Vopt"), ("Contig", "Contig"), ("AuslogicsDefrag", "Auslogics Defrag"),
+        ("Clonezilla", "Clonezilla"), ("clonezilla", "Clonezilla"), ("Acronis", "Acronis"),
+        ("AcronisTrueImage", "Acronis True Image"), ("Macrium", "Macrium Reflect"), ("MacriumReflect", "Macrium Reflect"),
+        ("AOMEIBackupper", "傲梅轻松备份"), ("轻松备份", "傲梅轻松备份"), ("TodoBackup", "EaseUS Todo Backup"),
+    ]
+    return names
+
+
+def load_program_names():
+    """从配置文件加载程序名映射，合并到内置映射表"""
+    global _KNOWN_PROGID_MAP
+    # 先加载内置默认
+    builtin = _generate_default_program_names()
+    # 尝试加载配置文件
+    try:
+        if os.path.exists(PROGRAM_NAMES_FILE):
+            with open(PROGRAM_NAMES_FILE, 'r', encoding='utf-8') as f:
+                user_names = json.load(f)
+            if isinstance(user_names, list):
+                builtin.extend(user_names)
+        else:
+            # 首次运行，生成默认配置文件
+            try:
+                with open(PROGRAM_NAMES_FILE, 'w', encoding='utf-8') as f:
+                    json.dump(builtin, f, ensure_ascii=False, indent=2)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    _KNOWN_PROGID_MAP = builtin
+    return len(builtin)
+
+
+load_program_names()
+
+
+_KNOWN_PROGID_MAP_SORTED = None
+
+
+def _get_sorted_map():
+    """返回按 keyword 长度降序缓存的识别映射（长名优先，避免重复排序）"""
+    global _KNOWN_PROGID_MAP_SORTED
+    if _KNOWN_PROGID_MAP_SORTED is None:
+        _KNOWN_PROGID_MAP_SORTED = sorted(_KNOWN_PROGID_MAP,
+                                          key=lambda kv: len(kv[0]), reverse=True)
+    return _KNOWN_PROGID_MAP_SORTED
+
+
+def _kw_boundary(pid_lower, kw):
+    """短 keyword（≤3字符）匹配要求字符边界，避免误配。
+    例："pps" 不得命中 "windowsapps"（前有字母 'a'）。"""
+    idx = pid_lower.find(kw)
+    while idx != -1:
+        before = pid_lower[idx - 1] if idx > 0 else ""
+        after = pid_lower[idx + len(kw)] if idx + len(kw) < len(pid_lower) else ""
+        if (not before or not before.isalnum()) and (not after or not after.isalnum()):
+            return True
+        idx = pid_lower.find(kw, idx + 1)
+    return False
+
+
+def get_extension_paths(ext, prog_id=None):
+    """
+    获取扩展名对应的保护项路径定义。
+    统一维护 3 个扩展名键 + 2 个 UserChoice 键 + 2 个 command 键，
+    额外保留 HKLM command 作为补充验证位置，不影响主保护逻辑。
+    """
+    if prog_id is None:
+        prog_id = get_prog_id(ext)
+
+    paths = {
+        "hkcr_ext": (HKCR, ext, ""),
+        "hkcu_ext": (HKCU, f"Software\\Classes\\{ext}", ""),
+        "hklm_ext": (HKLM, f"SOFTWARE\\Classes\\{ext}", ""),
+        "userchoice_progid": (HKCU, f"{USERCHOICE_BASE}\\{ext}\\UserChoice", "ProgId"),
+        "userchoice_hash": (HKCU, f"{USERCHOICE_BASE}\\{ext}\\UserChoice", "Hash"),
+    }
+    if prog_id:
+        paths["hkcr_command"] = (HKCR, f"{prog_id}\\shell\\open\\command", "")
+        paths["hkcu_command"] = (HKCU, f"Software\\Classes\\{prog_id}\\shell\\open\\command", "")
+        paths["hklm_command"] = (HKLM, f"SOFTWARE\\Classes\\{prog_id}\\shell\\open\\command", "")
+    return paths
+
+
+def _is_valid_prog_name(val):
+    """程序白名单输入校验：必须像真实进程名（含字母、无路径分隔符）。
+    市面逻辑：白名单从程序选择器添加，手动输入仅作补充且必须可识别。
+    输入"1"、单字符、含路径分隔符等一律拒绝。"""
+    v = (val or "").strip()
+    if not v:
+        return False, "程序名不能为空"
+    if len(v) < 2:
+        return False, f"「{v}」过短，请输入完整进程名（如 notepad.exe）"
+    if re.search(r"[\\/:*?\"<>|]", v):
+        return False, f"「{v}」包含非法字符，请输入进程名而非路径"
+    if not re.search(r"[A-Za-z\u4e00-\u9fff]", v):
+        return False, f"「{v}」不是有效程序名，请用「从程序/进程选择」挑选"
+    return True, ""
+
+
+def _normalize_ext_input(raw):
+    """扩展名白名单输入规范化 + 校验：统一带点、去通配符、必须含字母。
+    返回 (ok, 规范值或错误信息)。"""
+    v = (raw or "").strip().lower().replace("*", "")
+    v = v.lstrip(".")
+    if not v:
+        return False, "扩展名不能为空"
+    if not re.fullmatch(r"[a-z0-9]{1,12}", v):
+        return False, f"「{raw}」不是有效扩展名（字母/数字，最长12位）"
+    if not re.search(r"[a-z]", v):
+        return False, f"「{raw}」无效：扩展名需包含字母（如 .7z、.jpg）"
+    return True, "." + v
+
+
+def progid_to_path(prog_id):
+    """从 ProgId 读取关联程序的 exe 路径（解析 shell\\open\\command 命令）。
+    返回空串表示无法定位可执行文件。"""
+    if not prog_id:
+        return ""
+    for root, base in [(HKCR, prog_id), (HKCU, f"Software\\Classes\\{prog_id}")]:
+        try:
+            cmd, _ = reg_read_value(root, f"{base}\\shell\\open\\command", "")
+            if not cmd:
+                cmd, _ = reg_read_value(root, f"{base}\\shell\\open\\command", "DelegateExecute")
+            if cmd:
+                m = re.match(r'^\s*"([^"]+\.exe)"', cmd, re.I)
+                if not m:
+                    m = re.match(r'^\s*([^\s"]+\.exe)', cmd, re.I)
+                if m:
+                    return m.group(1)
+        except Exception:
+            continue
+    return ""
+
+
+LOCK_UNLOCKABLE_EXTS = frozenset({
+    ".sys", ".dll", ".exe", ".lnk", ".com", ".bat", ".cmd",
+    ".ps1", ".psm1", ".psd1", ".vbs", ".vbe", ".jse", ".wsf", ".wsh",
+    ".msc", ".ocx", ".msi", ".inf", ".reg", ".scr", ".pif", ".cpl",
+    ".drv", ".fon", ".mod", ".o", ".obj", ".lib",
+})
+
+
+def snapshot_extension(ext):
+    """
+    对单个扩展名拍摄保护项快照。
+    保护项必须稳定、可比对，command 位置在无 ProgId 时保留为 None，
+    不再使用错误的默认 ProgId 伪造路径。
+    """
+    prog_id = get_prog_id(ext)
+    paths = get_extension_paths(ext, prog_id)
+    snap = {}
+    for key, (root, path, name) in paths.items():
+        if root is HKCR and HKCU_REMAPPED:
+            # TI 下 HKCR 不含用户 HKCU\Software\Classes 覆盖；必须与
+            # check_extension 的合并视图（read_hkcr_effective）口径一致，
+            # 否则快照 hkcr_ext 只记 HKLM 部分、检测却比对合并视图，
+            # 用户级覆盖的扩展名会被误报为"被篡改"
+            val, typ = read_hkcr_effective(path, name)
+            present = val is not None
+            read_ok = True
+        else:
+            # probe：区分"值存在 / 键在但无值 / 读取失败(盲区)"三种状态，
+            # 快照显式记录 present 与 read_ok，避免空值与读取失败混淆
+            val, typ, present, read_ok = reg_probe_value(root, path, name)
+        snap[key] = {
+            "root": _key_root_name(key) or ROOT_NAME_MAP.get(root, "?"),
+            "path": path,
+            "name": name,
+            "value": val,
+            "type": typ,
+            "present": present,
+            "read_ok": read_ok,
+            "prog_id": prog_id if key in ("hkcr_command", "hkcu_command", "hklm_command") else None,
+        }
+
+    # 只有在真正拿不到 ProgId 时，保留空命令项，避免伪造错误路径造成误判
+    for key in ("hkcr_command", "hkcu_command", "hklm_command"):
+        if key not in snap:
+            snap[key] = {
+                "root": "HKCR" if key == "hkcr_command" else "HKCU" if key == "hkcu_command" else "HKLM",
+                "path": "",
+                "name": "",
+                "value": None,
+                "type": None,
+                "present": False,
+                "read_ok": True,
+                "prog_id": None,
+            }
+    return snap
+
+
+def enumerate_all_extensions():
+    r"""
+    扫描注册表中所有扩展名（以.开头的子键）。
+    从 HKCR、HKCU\Software\Classes、HKLM\SOFTWARE\Classes 合并去重。
+    统一转小写——Windows注册表不区分大小写，避免.M2T和.m2t被当作两个扩展名。
+    """
+    exts = set()
+    # HKCR
+    for sk in reg_enum_subkeys(HKCR, ""):
+        if sk.startswith("."):
+            exts.add(sk.lower())
+    # HKCU
+    for sk in reg_enum_subkeys(HKCU, "Software\\Classes"):
+        if sk.startswith("."):
+            exts.add(sk.lower())
+    # HKLM
+    for sk in reg_enum_subkeys(HKLM, "SOFTWARE\\Classes"):
+        if sk.startswith("."):
+            exts.add(sk.lower())
+    # FileExts (UserChoice 存在的扩展名)
+    for sk in reg_enum_subkeys(HKCU, USERCHOICE_BASE):
+        if sk.startswith("."):
+            exts.add(sk.lower())
+    return sorted(exts)
+
+
+class BaselineManager:
+    def __init__(self):
+        self.baseline = {}
+        self.config = {}
+        self._lock = threading.Lock()
+        self._ensure_dirs()
+        self.load()
+    def _ensure_dirs(self):
+        os.makedirs(HISTORY_DIR, exist_ok=True)
+
+    def load(self):
+        with self._lock:
+            if os.path.exists(BASELINE_FILE):
+                try:
+                    with open(BASELINE_FILE, 'r', encoding='utf-8') as f:
+                        self.baseline = json.load(f)
+                except (json.JSONDecodeError, OSError) as e:
+                    logger.error(f"加载基准失败: {e}")
+                    self.baseline = {}
+            if os.path.exists(CONFIG_FILE):
+                try:
+                    with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
+                        self.config = json.load(f)
+                except (json.JSONDecodeError, OSError) as e:
+                    self.config = {}
+            # 初始化默认白名单配置
+            if "whitelist_exts" not in self.config:
+                self.config["whitelist_exts"] = []
+            if "whitelist_programs" not in self.config:
+                # 默认添加安全软件到白名单程序
+                self.config["whitelist_programs"] = [
+                    "火绒安全", "360安全卫士", "360杀毒", "卡巴斯基",
+                    "电脑管家", "Windows Defender", "金山毒霸", "瑞星杀毒"
+                ]
+                try:
+                    with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
+                        json.dump(self.config, f, ensure_ascii=False, indent=2)
+                except Exception:
+                    pass
+
+    def save(self):
+        with self._lock:
+            try:
+                with open(BASELINE_FILE, 'w', encoding='utf-8') as f:
+                    json.dump(self.baseline, f, ensure_ascii=False, indent=2)
+            except OSError as e:
+                logger.error(f"保存基准失败: {e}")
+
+    def save_config(self):
+        with self._lock:
+            try:
+                with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
+                    json.dump(self.config, f, ensure_ascii=False, indent=2)
+            except OSError as e:
+                logger.error(f"保存配置失败: {e}")
+
+    def is_initialized(self):
+        return bool(self.baseline) and self.config.get("initialized", False)
+
+    def create_baseline(self, mode="current", progress_cb=None):
+        """
+        创建全扩展名基准。
+        mode: "current" = 以目前方式为基准; "default" = 以默认方式为基准
+        progress_cb: 可选回调函数(当前索引, 总数)用于进度显示
+        """
+        if mode == "default":
+            # 默认方式：清除所有 UserChoice，让系统回退到 HKLM 默认关联
+            self._clear_all_user_choice()
+            time.sleep(0.5)  # 等待系统刷新
+
+        exts = enumerate_all_extensions()
+        total = len(exts)
+        new_baseline = {}
+        errors = 0
+        for i, ext in enumerate(exts):
+            try:
+                new_baseline[ext] = snapshot_extension(ext)
+            except Exception as e:
+                errors += 1
+                logger.error(f"快照扩展名 {ext} 失败: {e}")
+            if progress_cb and (i % 50 == 0 or i == total - 1):
+                try:
+                    progress_cb(i + 1, total)
+                except Exception:
+                    pass
+
+        # 保存历史版本
+        self._push_history()
+
+        with self._lock:
+            self.baseline = new_baseline
+        self.save()
+        self.config["initialized"] = True
+        self.config["baseline_mode"] = mode
+        self.config["baseline_time"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        self.config["extension_count"] = len(new_baseline)
+        self.save_config()
+        # 基准重建后重新落实单扩展名锁定：删除UserChoice + HKCR默认=锁定应用，
+        # 使锁定不受"以目前方式为基准"重建影响
+        self._reapply_locked_defaults()
+        log_event("ALL", "创建基准", "成功", f"模式={mode}, 扩展名数={len(new_baseline)}, 错误={errors}")
+        return len(new_baseline)
+
+    def _reapply_locked_defaults(self):
+        """基准创建/重建后重新落实单扩展名锁定（锁定优先于基准）"""
+        locked = self.config.get("locked_defaults", {}) or {}
+        if not locked:
+            return
+        ok = 0
+        for ext, progid in locked.items():
+            try:
+                force_delete_userchoice(ext)
+                with winreg.CreateKeyEx(HKCR, ext, 0, KEY_SET_VALUE_64) as k:
+                    winreg.SetValueEx(k, None, 0, winreg.REG_SZ, progid)
+                try:
+                    self.update_extension(ext, reason="锁定重落实")  # 同步基准为锁定态
+                except Exception:
+                    pass
+                ok += 1
+            except Exception:
+                continue
+        if ok:
+            log_event("LOCK", "重建基准后重新锁定", "成功", f"{ok}/{len(locked)}个扩展名")
+
+    def _clear_all_user_choice(self):
+        """清除所有 UserChoice 键（用于默认模式）"""
+        exts = reg_enum_subkeys(HKCU, USERCHOICE_BASE)
+        count = 0
+        for ext in exts:
+            if ext.startswith("."):
+                uc_path = f"{USERCHOICE_BASE}\\{ext}\\UserChoice"
+                # 删除 Hash 和 ProgId
+                reg_delete_value(HKCU, uc_path, "Hash")
+                reg_delete_value(HKCU, uc_path, "ProgId")
+                # 删除 UserChoice 项
+                reg_delete_key(HKCU, uc_path)
+                count += 1
+        log_event("ALL", "清除UserChoice", "成功", f"清除{count}个")
+        return count
+
+    def _push_history(self):
+        """将当前基准推入历史，保留最近5个版本"""
+        if not os.path.exists(BASELINE_FILE):
+            return
+        try:
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            hist_file = os.path.join(HISTORY_DIR, f"baseline_{ts}.json")
+            shutil.copy2(BASELINE_FILE, hist_file)
+            # 只保留最近 N 个（从配置读取，默认MAX_HISTORY_VERSIONS）
+            max_ver = self.config.get("history_versions", MAX_HISTORY_VERSIONS)
+            hist_files = sorted(
+                [f for f in os.listdir(HISTORY_DIR) if f.startswith("baseline_") and f.endswith(".json")],
+                reverse=True
+            )
+            for old in hist_files[max_ver:]:
+                try:
+                    os.remove(os.path.join(HISTORY_DIR, old))
+                except OSError:
+                    pass
+        except OSError as e:
+            logger.error(f"历史版本保存失败: {e}")
+
+    def list_history(self):
+        """列出历史版本"""
+        if not os.path.exists(HISTORY_DIR):
+            return []
+        files = sorted(
+            [f for f in os.listdir(HISTORY_DIR) if f.startswith("baseline_") and f.endswith(".json")],
+            reverse=True
+        )
+        return files
+
+    def restore_history(self, filename):
+        """从历史版本恢复基准"""
+        path = os.path.join(HISTORY_DIR, filename)
+        if not os.path.exists(path):
+            return False
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            self._push_history()
+            with self._lock:
+                self.baseline = data
+            self.save()
+            log_event("ALL", "恢复历史基准", "成功", filename)
+            return True
+        except (json.JSONDecodeError, OSError) as e:
+            log_event("ALL", "恢复历史基准", "失败", str(e))
+            return False
+
+    def update_extension(self, ext, reason="用户单次同意"):
+        """
+        更新单个扩展名的基准（用户单次同意或锁定同步等场景调用）。
+        同时推入历史版本。
+        """
+        self._push_history()
+        with self._lock:
+            self.baseline[ext] = snapshot_extension(ext)
+        self.save()
+        log_event(ext, "更新基准", "成功", reason)
+        return True
+
+    def update_selected_extensions(self, ext_list):
+        """批量更新选中扩展名的基准（对比选择后调用）"""
+        self._push_history()
+        count = 0
+        with self._lock:
+            for ext in ext_list:
+                try:
+                    self.baseline[ext] = snapshot_extension(ext)
+                    count += 1
+                except Exception:
+                    pass
+        self.save()
+        log_event("SYSTEM", "批量更新基准", "成功", f"更新{count}/{len(ext_list)}个扩展名")
+        return count
+
+    def clear_userchoice(self, ext):
+        """
+        将基准中该扩展名的 UserChoice 项设为 None。
+        因 Windows 保护 UserChoice 拒绝写入，删除键后需同步更新基准，
+        避免后续扫描重复检测"缺失"。
+        """
+        changed = False
+        with self._lock:
+            if ext in self.baseline:
+                for key in ("userchoice_progid", "userchoice_hash"):
+                    if key in self.baseline[ext]:
+                        if self.baseline[ext][key].get("value") is not None:
+                            self.baseline[ext][key]["value"] = None
+                            self.baseline[ext][key]["type"] = None
+                            changed = True
+        if changed:
+            self.save()
+            log_event(ext, "UserChoice", "基准已清除", "Windows保护拒绝写入,删除键后同步基准")
+        return changed
+
+    def get_protected_extensions(self):
+        with self._lock:
+            return list(self.baseline.keys())
+
+    def get_baseline_item(self, ext, key):
+        with self._lock:
+            return self.baseline.get(ext, {}).get(key)
+
+
+class ChangeHistoryManager:
+    """记录所有扩展名关联更改，支持回看和当前状态检测"""
+    MAX_RECORDS = 500
+
+    def __init__(self, data_dir):
+        self.data_dir = data_dir
+        self.history_file = os.path.join(data_dir, "change_history.json")
+        self.records = []
+        self.audit_level = "normal"
+        self._load()
+
+    def set_audit_level(self, level):
+        if level in ("minimal", "normal", "detailed", "full"):
+            self.audit_level = level
+
+    def _load(self):
+        try:
+            if os.path.exists(self.history_file):
+                with open(self.history_file, "r", encoding="utf-8") as f:
+                    self.records = json.load(f)
+        except Exception:
+            self.records = []
+
+    def _save(self):
+        try:
+            if len(self.records) > self.MAX_RECORDS:
+                self.records = self.records[-self.MAX_RECORDS:]
+            with open(self.history_file, "w", encoding="utf-8") as f:
+                json.dump(self.records, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    def _normalize_source(self, source=None):
+        if not source:
+            return {
+                "process_name": "unknown",
+                "process_path": "",
+                "command_line": "",
+                "digital_signature": "unknown",
+                "parent_process": "",
+                "parent_path": "",
+                "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "registry_path": "",
+                "old_value": "",
+                "new_value": "",
+            }
+        data = {
+            "process_name": source.get("process_name") or "unknown",
+            "process_path": source.get("process_path") or "",
+            "command_line": source.get("command_line") or "",
+            "digital_signature": source.get("digital_signature") or "unknown",
+            "parent_process": source.get("parent_process") or "",
+            "parent_path": source.get("parent_path") or "",
+            "timestamp": source.get("timestamp") or time.strftime("%Y-%m-%d %H:%M:%S"),
+            "registry_path": source.get("registry_path") or "",
+            "old_value": source.get("old_value") or "",
+            "new_value": source.get("new_value") or "",
+        }
+        return data
+
+    def add_record(self, ext, tamperer, changes, action, result, source=None, audit_level=None):
+        """添加一条更改记录
+        action: auto_blocked / user_consent / detected_only
+        result: success / fail / partial
+        source: 进程/注册表来源追踪信息
+        """
+        src = self._normalize_source(source)
+        level = self.audit_level
+        # 根据记录级别裁剪source信息
+        if level == "minimal":
+            src = {"process_name": src.get("process_name", "unknown")}
+        elif level == "normal":
+            src = {k: src.get(k) for k in ("process_name", "process_path", "timestamp")}
+        elif level == "detailed":
+            src = {k: src.get(k) for k in ("process_name", "process_path", "command_line", "parent_process", "timestamp")}
+        # full: 保留全部
+        record = {
+            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "ext": ext,
+            "tamperer": tamperer or "未知",
+            "changes": changes,
+            "action": action,
+            "result": result,
+            "audit_level": level,
+            "source": src,
+        }
+        self.records.append(record)
+        self._save()
+
+    def get_records(self, ext=None, limit=100):
+        """获取更改记录，可按扩展名筛选"""
+        if ext:
+            filtered = [r for r in self.records if r["ext"] == ext]
+        else:
+            filtered = self.records
+        return filtered[-limit:]
+
+    def export_records(self, path):
+        """导出审计日志为 JSON 文件"""
+        payload = {
+            "exported_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "records": self.records,
+        }
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        return True
+
+    def clear(self):
+        self.records = []
+        self._save()
+
+
+__all__ = [
+    'BaselineManager',
+    'ChangeHistoryManager',
+    'LOCK_UNLOCKABLE_EXTS',
+    '_KNOWN_PROGID_MAP',
+    '_KNOWN_PROGID_MAP_SORTED',
+    '_generate_default_program_names',
+    '_get_sorted_map',
+    '_is_valid_prog_name',
+    '_kw_boundary',
+    '_normalize_ext_input',
+    'enumerate_all_extensions',
+    'get_extension_paths',
+    'load_program_names',
+    'progid_to_path',
+    'snapshot_extension',
+]

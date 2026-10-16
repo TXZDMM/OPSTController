@@ -16,7 +16,7 @@ def _keep_tk_data(name):
     return True
 
 a = Analysis(
-    ['extension_protector.py'],
+    ['main.py'],
     pathex=[],
     binaries=[],
     datas=[],

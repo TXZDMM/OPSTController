@@ -17,7 +17,8 @@ OPSTController_root/build/
 OPSTController_root/dist/
 
 # 运行时用户数据（首次运行自动生成，不推送）
-OPSTController_root/userdata/
+OPSTController_root/userdata/*
+!OPSTController_root/userdata/.gitkeep
 
 # 调试/构建残留（不推送）
 OPSTController_root/build_out.txt
@@ -92,3 +93,28 @@ OPSTController_root/tl_out.txt
 OPSTController_root/wmic_out.txt
 OPSTController_root/wtest*.txt
 OPSTController_root/*_test.txt
+
+# ============ 2026-10-17 构建/发布收敛补全（对应更改 7 清单） ============
+# 通用虚拟环境与构建产物（不限子目录；上方已有 OPSTController_root/ 限定版，此处补通用版）
+.venv/
+venv/
+build/
+dist/
+dist_tp/
+_dist_tmp/
+
+# Python 字节码 *.pyc（上方 *.py[cod] 已覆盖，此处按更改 7 清单显式列出）
+*.pyc
+
+# release.py 发布组装临时目录（中间产物，不入库）
+_release_tmp/
+
+# 用户运行时数据（保留 userdata/.gitkeep 占位文件，其余内容不入库）
+userdata/*
+!userdata/.gitkeep
+
+# 发布 zip 包（改由 GitHub Releases 分发，仓库内不保留任何 zip）
+*.zip
+
+# 调试/构建输出文本（不限子目录）
+*_out.txt
