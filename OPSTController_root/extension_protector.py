@@ -2280,6 +2280,71 @@ def get_extension_paths(ext, prog_id=None):
     return paths
 
 
+def _is_valid_prog_name(val):
+    """程序白名单输入校验：必须像真实进程名（含字母、无路径分隔符）。
+    市面逻辑：白名单从程序选择器添加，手动输入仅作补充且必须可识别。
+    输入"1"、单字符、含路径分隔符等一律拒绝。"""
+    v = (val or "").strip()
+    if not v:
+        return False, "程序名不能为空"
+    if len(v) < 2:
+        return False, f"「{v}」过短，请输入完整进程名（如 notepad.exe）"
+    if re.search(r"[\\/:*?\"<>|]", v):
+        return False, f"「{v}」包含非法字符，请输入进程名而非路径"
+    if not re.search(r"[A-Za-z\u4e00-\u9fff]", v):
+        return False, f"「{v}」不是有效程序名，请用「从程序/进程选择」挑选"
+    return True, ""
+
+
+def _normalize_ext_input(raw):
+    """扩展名白名单输入规范化 + 校验：统一带点、去通配符、必须含字母。
+    返回 (ok, 规范值或错误信息)。"""
+    v = (raw or "").strip().lower().replace("*", "")
+    v = v.lstrip(".")
+    if not v:
+        return False, "扩展名不能为空"
+    if not re.fullmatch(r"[a-z0-9]{1,12}", v):
+        return False, f"「{raw}」不是有效扩展名（字母/数字，最长12位）"
+    if not re.search(r"[a-z]", v):
+        return False, f"「{raw}」无效：扩展名需包含字母（如 .7z、.jpg）"
+    return True, "." + v
+
+
+def _human_change_text(ext, mismatches, tamperer_name=None):
+    """生成「[谁]将[什么]从[什么]更改成了[什么]」人类可读更改描述。
+    用于日志尾部与弹窗标题，替代原始注册表键值对（用户无法直接读懂）。
+    中括号用 []（用户指定），不用【】。"""
+    def _fmt(v):
+        if v is None or v == "":
+            return None
+        n, _ = identify_tamperer(v)
+        return n or str(v)
+    if not mismatches:
+        return f"{ext} 被更改"
+    key, bl_val, cur_val, _ = mismatches[0]
+    if key in ("userchoice_progid", "hkcr_ext", "hkcu_ext", "hklm_ext"):
+        what = f"{ext} 的默认打开方式"
+    elif str(key).endswith("_command"):
+        what = f"{ext} 的打开命令"
+    else:
+        what = f"{ext} 的相关设置"
+    # "从"：优先基准值；基准该位置无记录时回退其他不一致项的基准值；
+    # 全部无记录 → 显示"系统默认"（避免"无"误导，如 .json 用户感知默认记事本）
+    frm = _fmt(bl_val)
+    if frm is None:
+        for _, bv, _, _ in mismatches[1:]:
+            frm = _fmt(bv)
+            if frm:
+                break
+    if frm is None:
+        frm = "系统默认"
+    who = tamperer_name or _fmt(cur_val) or "未知程序"
+    to = _fmt(cur_val)
+    if to is None:
+        to = "无"
+    return f"[{who}]将[{what}]从[{frm}]更改成了[{to}]"
+
+
 def progid_to_path(prog_id):
     """从 ProgId 读取关联程序的 exe 路径（解析 shell\\open\\command 命令）。
     返回空串表示无法定位可执行文件。"""
@@ -3340,6 +3405,24 @@ class ProtectionEngine:
                         else:
                             fail += 2
                             details.append(f"UserChoice:{'/'.join(uc_parts) if uc_parts else '失败'}")
+                # === FileExts 残留清理 ===
+                # UserChoice 删除/写回后，Windows 双击解析会回退到
+                # FileExts\<ext>\OpenWithList 的 MRU（最近使用记录，如 NOTEPAD.EXE）
+                # 或 OpenWithProgids 残留条目（如 json_auto_file），导致
+                # "注册表已恢复一致、深层扫描无异常，但双击仍打开篡改程序"
+                # （10-16 实锤：恢复后 FileExts\.json\OpenWithList 仍有
+                #  NOTEPAD.EXE + OPSTcontroller.exe，双击=记事本）。
+                try:
+                    _fe_base = f"{USERCHOICE_BASE}\\{ext}"
+                    _cleaned_fe = []
+                    if reg_delete_key(HKCU, _fe_base + "\\OpenWithList"):
+                        _cleaned_fe.append("OpenWithList已清")
+                    if reg_delete_key(HKCU, _fe_base + "\\OpenWithProgids"):
+                        _cleaned_fe.append("OpenWithProgids已清")
+                    if _cleaned_fe:
+                        details.append("FileExts:" + "/".join(_cleaned_fe))
+                except Exception as e:
+                    details.append(f"FileExts:清理失败({e})")
                 continue
 
             bl_item = bl.get(key)
@@ -3700,10 +3783,10 @@ class NotificationToast:
         # 标题行：谁改了什么（长文本自动换行）
         title_frame = tk.Frame(content, bg="#34495e")
         title_frame.pack(fill="x")
-        if self.tamperer_name:
-            title_text = f"[{self.tamperer_name}] 更改了 {self.ext}"
-        else:
-            title_text = f"{self.ext} 被更改"
+        try:
+            title_text = _human_change_text(self.ext, self.mismatches, self.tamperer_name)
+        except Exception:
+            title_text = f"[{self.tamperer_name}] 更改了 {self.ext}" if self.tamperer_name else f"{self.ext} 被更改"
         tk.Label(title_frame, text=title_text,
                  font=("微软雅黑", 11, "bold"), fg="#ecf0f1",
                  bg="#34495e", anchor="w", justify="left", wraplength=390
@@ -4382,7 +4465,7 @@ class MonitorThread(threading.Thread):
         """单个子树的阻塞式注册表通知循环：键变化 → 设置唤醒事件"""
         while not self._notify_stop.is_set():
             try:
-                hkey = winreg.CreateKeyEx(root, sub, 0, KEY_READ | KEY_NOTIFY)
+                hkey = winreg.CreateKeyEx(root, sub, 0, winreg.KEY_READ | KEY_NOTIFY)
             except Exception:
                 # 子树不可打开（无此键/权限不足）：等待后重试，不崩溃
                 self._notify_stop.wait(3)
@@ -4935,7 +5018,8 @@ class MonitorThread(threading.Thread):
             if name:
                 tamperer = f" [{name}]"
         log_event(ext, "更改", "检测到", detail_str + (f" 篡改者={name}" if name else ""))
-        self.log_callback(f"检测到 {ext} 被更改: {detail_str}{tamperer}")
+        human_txt = _human_change_text(ext, mismatches, name)
+        self.log_callback(f"检测到 {ext} 被更改: {detail_str}{tamperer} |{human_txt}")
 
         # === 先询问后恢复（ask_first）===
         # 普通单次更改：不立即恢复，先弹窗让用户决定。
@@ -5540,25 +5624,20 @@ def lock_userchoice_strong(ext):
 
 
 def _get_all_protected_reg_paths(ext, prog_id=None):
-    """获取扩展名所有7个保护位置的注册表键路径（PowerShell格式）。
-    返回 [(key_name, reg_path), ...]"""
+    """获取扩展名保护位置的注册表键路径（PowerShell格式）。
+    返回 [(key_name, reg_path), ...]
+
+    注意：不再包含 .ext 根键（HKCR 的 .ext / HKCU Software Classes 的 .ext /
+    HKLM SOFTWARE Classes 的 .ext）的 ACL 锁定——锁定 .ext 根键会拒绝
+    其下一切子键写入（OpenWithProgids / OpenWithList），导致合法安装
+    程序设置文件关联时 "创建注册表项时出错 / 错误5 / 拒绝访问"
+    （10-16 实锤）。.ext 根键位置的防篡改由监控检测+自动恢复保证，
+    与杀软"拦截+恢复"逻辑一致；ACL 强锁仅保留 UserChoice 与 command
+    位置（安装程序不写这两处，误伤面小）。"""
     if prog_id is None:
         prog_id = get_prog_id(ext)
     paths = []
-    # 1. HKCR\.ext
-    paths.append(("hkcr_ext", f"Registry::HKEY_CLASSES_ROOT\\{ext}"))
-    # 2. HKCU\Software\Classes\.ext
-    if HKCU_REMAPPED:
-        sid = getattr(remap_hkcu_to_interactive_user, '_last_sid', None)
-        if sid:
-            paths.append(("hkcu_ext", f"Registry::HKEY_USERS\\{sid}\\Software\\Classes\\{ext}"))
-        else:
-            paths.append(("hkcu_ext", f"HKCU:\\Software\\Classes\\{ext}"))
-    else:
-        paths.append(("hkcu_ext", f"HKCU:\\Software\\Classes\\{ext}"))
-    # 3. HKLM\SOFTWARE\Classes\.ext
-    paths.append(("hklm_ext", "Registry::HKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\" + ext))
-    # 4. UserChoice键（含ProgId和Hash）
+    # UserChoice键（含ProgId和Hash）
     paths.append(("userchoice", _get_uc_registry_path(ext)))
     # 5. HKCR\{ProgId}\shell\open\command + HKCU + HKLM（HKCR是合并视图，三个物理路径都锁）
     if prog_id:
@@ -6907,6 +6986,18 @@ class MainWindow:
         def _sync_scroll(_e=None):
             try:
                 canvas.configure(scrollregion=canvas.bbox("all"))
+                # 自动隐藏滚动条：内容未超出视口时不显示（状态页等短页面
+                # 不再出现多余的滚动条；内容超高时自动恢复显示）
+                try:
+                    _bb = canvas.bbox("all")
+                    if _bb[3] - _bb[1] <= canvas.winfo_height() + 2:
+                        if vsb.winfo_manager():
+                            vsb.pack_forget()
+                    else:
+                        if not vsb.winfo_manager():
+                            vsb.pack(side="right", fill="y", before=canvas)
+                except Exception:
+                    pass
             except Exception:
                 pass
         content.bind("<Configure>", _sync_scroll)
@@ -6931,8 +7022,22 @@ class MainWindow:
         if not getattr(self, "_scroll_bound", False):
             self._scroll_bound = True
             def _on_mousewheel(_e):
-                # 小项自身的 handler 已 return "break" 阻断；能到这里说明
-                # 鼠标不在小项上 → 滚动当前可见页面
+                # 弹窗/详情窗口（Toplevel）：只滚动该窗口自身的活动滚动控件，
+                # 绝不带动主界面——bind_all 在 Toplevel 内也会触发本回调，
+                # 若不拦截会导致"弹窗里滚轮，主界面跟着滚"。
+                try:
+                    _tl = _e.widget.winfo_toplevel()
+                except Exception:
+                    _tl = None
+                if _tl is not None and _tl is not self.root:
+                    _tw = getattr(_tl, "_wheel_text", None)
+                    if _tw is not None:
+                        try:
+                            _tw.yview_scroll(int(-_e.delta / 120), "units")
+                        except Exception:
+                            pass
+                    return
+                # 主窗口内：滚动当前可见页面
                 for c in self._scroll_canvases:
                     if c.winfo_ismapped():
                         try:
@@ -7777,7 +7882,7 @@ class MainWindow:
             st = tk.Label(row, text="未检测", font=("微软雅黑", 9),
                           fg=self.C["text3"], bg=self.C["card"], anchor="w")
             st.pack(side="left", fill="x", expand=True)
-            btn = self._mk_button(row, "修复", None, kind="default")
+            btn = self._mk_button(row, "查看输出", None, kind="default")
             btn.configure(state="disabled")
             btn.pack(side="right")
             self._qc_labels[key] = (st, btn)
@@ -8104,16 +8209,24 @@ class MainWindow:
         # 保存 Listbox 引用：弹窗「永久关闭」新增白名单后实时刷新（不重建页面）
         self._wl_ext_listbox = ext_listbox
         for e in cfg.get("whitelist_exts", []):
-            ext_listbox.insert(tk.END, e)
+            # 兼容历史存量：无点项显示时补点（统一带点存储）
+            ext_listbox.insert(tk.END, str(e) if str(e).startswith(".") else "." + str(e))
         ext_entry = tk.Entry(body4, font=("微软雅黑", 9), bg=dark["btn"], fg=dark["text"],
                              relief="flat", highlightthickness=0, insertbackground=dark["text"])
         ext_entry.pack(fill="x", pady=4)
         def add_whitelist_ext():
-            val = ext_entry.get().strip().lower()
-            if val and val not in [ext_listbox.get(i).lower() for i in range(ext_listbox.size())]:
+            raw = ext_entry.get().strip().lower()
+            ok, res = _normalize_ext_input(raw)
+            if not ok:
+                if raw:
+                    self._append_log(f"白名单扩展名添加失败：{res}", "warn")
+                return
+            val = res
+            if val not in [ext_listbox.get(i).lower() for i in range(ext_listbox.size())]:
                 ext_listbox.insert(tk.END, val)
                 ext_entry.delete(0, tk.END)
                 save_settings()
+                self._append_log(f"已添加白名单扩展名: {val}", "success")
         def del_whitelist_ext():
             sel = ext_listbox.curselection()
             if sel:
@@ -8141,10 +8254,16 @@ class MainWindow:
         prog_entry.pack(fill="x", pady=4)
         def add_whitelist_prog():
             val = prog_entry.get().strip()
-            if val and val not in [prog_listbox.get(i) for i in range(prog_listbox.size())]:
+            ok, err = _is_valid_prog_name(val)
+            if not ok:
+                if val:
+                    self._append_log(f"白名单程序添加失败：{err}", "warn")
+                return
+            if val not in [prog_listbox.get(i) for i in range(prog_listbox.size())]:
                 prog_listbox.insert(tk.END, val)
                 prog_entry.delete(0, tk.END)
                 save_settings()
+                self._append_log(f"已添加白名单程序: {val}", "success")
         def del_whitelist_prog():
             sel = prog_listbox.curselection()
             if sel:
@@ -8154,10 +8273,10 @@ class MainWindow:
         prog_ops.pack(fill="x")
         self._mk_button(prog_ops, "添加", add_whitelist_prog, width=8, small_adapt=True).pack(side="left", padx=(0, 8))
         self._mk_button(prog_ops, "删除选中", del_whitelist_prog, width=10, small_adapt=True).pack(side="left", padx=(0, 8))
-        self._mk_button(prog_ops, "从本机程序选择", lambda: self._pick_program(
+        self._mk_button(prog_ops, "从程序/进程选择", lambda: self._pick_program(
             lambda name: self._add_prog_to_listbox(prog_listbox, name)),
             small_adapt=True).pack(side="left")
-        tk.Label(body4, text="识别对象为程序名（进程名），可从本机已安装程序或当前运行进程中选择，无需手动输入",
+        tk.Label(body4, text="推荐用「从程序/进程选择」添加；手动输入须填完整进程名（如 notepad.exe），无效输入会被拒绝",
                  font=("微软雅黑", 8), fg=dark["text3"], bg=dark["card"], anchor="w", justify="left").pack(fill="x")
 
         # ===== 节4.5：进程黑名单 =====
@@ -8251,7 +8370,7 @@ class MainWindow:
             cfg["clear_log_on_start"] = clearlog_var.get()
             cfg["persistent_no_kill"] = nokill_var.get()
             cfg["batch_popup_mode"] = batch_popup_var.get()
-            cfg["whitelist_exts"] = _merge_keep_cfg(ext_listbox, cfg.get("whitelist_exts", []))
+            cfg["whitelist_exts"] = self._merge_keep_cfg(ext_listbox, cfg.get("whitelist_exts", []))
             cfg["whitelist_programs"] = [prog_listbox.get(i) for i in range(prog_listbox.size())]
             self.baseline_mgr.save_config()
             if autostart_var.get():
@@ -9085,6 +9204,10 @@ class MainWindow:
                 text.insert("end", "\n")
             text.tag_config("header", foreground="#58a6ff", font=("Consolas", 9, "bold"))
             text.config(state="disabled")
+            try:
+                detail_win._wheel_text = text  # 滚轮只滚动本窗口，不带动主界面
+            except Exception:
+                pass
 
             tk.Button(detail_win, text="关闭", font=("微软雅黑",9), width=12,
                       command=detail_win.destroy).pack(pady=8)
@@ -9785,7 +9908,7 @@ class MainWindow:
                 ok = res[key]
                 st.config(text=texts[key](ok), fg=(self.C["success"] if ok else self.C["error"]))
                 btn.configure(state="disabled" if ok else "normal",
-                              command=lambda k=key: self._repair_quick_fix(k, None))
+                              command=lambda k=key: self._qc_view_output(k, None))
             st, btn = self._qc_labels["lock"]
             ok, bad = res["lock"]
             if ok:
@@ -9794,11 +9917,55 @@ class MainWindow:
                 shown = "、".join(bad[:6]) + ("…" if len(bad) > 6 else "")
                 st.config(text=f"{len(bad)} 项锁定失效：{shown}", fg=self.C["error"])
             btn.configure(state="disabled" if ok else "normal",
-                          command=lambda: self._repair_quick_fix("lock", bad))
+                          command=lambda d=bad: self._qc_view_output("lock", d))
             self._repair_status_var.set(
-                "检测完成：异常项右侧「修复」按钮一键处理；修复后自动复查")
+                "检测完成：异常项右侧「查看输出」查看详情；修复请到对应页面处理")
         except Exception as e:
             self._repair_status_var.set(f"检测结果展示失败: {e}")
+
+    def _qc_view_output(self, key, data):
+        """查看输出：展示该检测项的详细状态（只读窗口 + 输出到主输出框），
+        不再一键修复——用户明确要求"修复按钮删除，改为查看输出"。"""
+        try:
+            lines = []
+            if key == "priv":
+                lines.append("提权与监控状态：")
+                lines.append(f"  提权状态：{getattr(self, 'ti_status', '未知')}")
+                mon = getattr(self, "monitor", None)
+                lines.append(f"  监控线程：{'运行中' if mon and mon.is_alive() else '未运行'}")
+                lines.append("  如需修复：到「状态」页点击 启动保护 / 重新启用")
+            elif key == "base":
+                bl = self.baseline_mgr.baseline
+                lines.append(f"基准完整性：共 {len(bl)} 项")
+                lines.append(f"  状态：{'基准正常' if len(bl) >= 50 else '基准过少，建议重建基准'}")
+                lines.append("  如需修复：到「扩展名·默认应用」页点击 备份当前")
+            elif key == "lock":
+                lines.append(f"锁定失效项：{len(data or [])} 个")
+                for e in (data or [])[:20]:
+                    exp = (self.baseline_mgr.config.get("locked_defaults", {}) or {}).get(e, "?")
+                    lines.append(f"  {e}  期望: {exp}  当前: {get_prog_id(e) or '无'}")
+                lines.append("  如需修复：到「扩展名·默认应用」页选中该行重新锁定")
+            txt = "\n".join(lines)
+            self._append_log(f"[异常修复·查看输出] {key}:\n{txt}", "info")
+            # 只读展示窗口
+            dlg = tk.Toplevel(self.root)
+            dlg.title(f"查看输出 - {key}")
+            dlg.geometry("560x400")
+            dlg.configure(bg=self.C["bg"])
+            dlg.transient(self.root)
+            t = tk.Text(dlg, font=("Consolas", 9), wrap="word",
+                        bg=self.C["btn"], fg=self.C["text"], relief="flat",
+                        highlightthickness=0, state="disabled")
+            t.pack(fill="both", expand=True, padx=14, pady=14)
+            t.config(state="normal")
+            t.insert("end", txt)
+            t.config(state="disabled")
+            try:
+                dlg._wheel_text = t
+            except Exception:
+                pass
+        except Exception as e:
+            self._append_log(f"[异常修复·查看输出] 失败: {e}", "error")
 
     def _repair_quick_fix(self, key, bad=None):
         """执行对应异常的一键修复"""
@@ -10494,8 +10661,9 @@ class MainWindow:
             self._defapps_status.config(
                 text=f"共 {total} 个扩展名受保护，当前显示 {shown} 行；双击行可跳转扩展名页")
             self._defapps_row = None
-            for b in self._defapps_btns.values():
-                b.configure(state="disabled")
+            for k, b in self._defapps_btns.items():
+                if k != "goto":
+                    b.configure(state="disabled")
         except Exception as e:
             self._defapps_status.config(text=f"加载失败: {e}", fg=self.C["error"])
 
@@ -10578,7 +10746,7 @@ class MainWindow:
             self._defapps_status.config(text=f"解锁失败: {e}", fg=self.C["error"])
 
     def _defapps_goto_detail(self, _e=None):
-        """跳转到扩展名页并预填锁定工具扩展名"""
+        """打开扩展名详情窗口（默认方式/当前状态/7位置/锁定/更改记录）"""
         try:
             sel = self._defapps_tv.selection()
             ext = None
@@ -10588,15 +10756,238 @@ class MainWindow:
                     ext = vals[0]
             if not ext and self._defapps_row:
                 ext = self._defapps_row[0]
-            self._select_nav("exts")
             if ext:
-                self._lock_ext_var.set(ext)
-                self._lock_ext_refresh_info()
-            else:
-                # 无选中行也正常跳转（不预填扩展名）
-                pass
+                self._show_ext_detail(ext)
         except Exception:
             pass
+
+    def _show_ext_detail(self, ext):
+        """扩展名详情窗口：显示默认方式/当前方式/7个保护位置/锁定状态/更改记录"""
+        try:
+            win = tk.Toplevel(self.root)
+            win.title(f"扩展名详情 - {ext}")
+            win.geometry("600x720")
+            win.configure(bg=self.C["bg"])
+            win.transient(self.root)
+            try:
+                win.grab_set()
+            except Exception:
+                pass
+
+            # ---- 标题 ----
+            tk.Label(win, text=f"扩展名详情：{ext}", font=("微软雅黑", 15, "bold"),
+                     bg=self.C["bg"], fg=self.C["text"]).pack(anchor="w", padx=16, pady=(14, 2))
+            tk.Label(win, text="基准快照 vs 当前注册表状态 · 双击行/「打开扩展名页」均进入此窗口",
+                     font=("微软雅黑", 8), bg=self.C["bg"], fg=self.C["text3"],
+                     anchor="w").pack(anchor="w", padx=16)
+
+            # ---- 摘要区 ----
+            bl = self.baseline_mgr.baseline.get(ext, {}) or {}
+            cur_prog = ""
+            try:
+                cur_prog = get_prog_id(ext) or ""
+            except Exception:
+                pass
+            # 基准主关联：UserChoice 无记录时回退 ext 三位置（如 WinRAR 锁定在 HKLM 级）
+            def _bl_main_progid():
+                for _k in ("userchoice_progid", "hkcr_ext", "hkcu_ext", "hklm_ext"):
+                    _v = (bl.get(_k, {}) or {}).get("value")
+                    if _v:
+                        return _v
+                return None
+            bl_main = _bl_main_progid()
+            cur_name = "系统默认"
+            cur_path = ""
+            if cur_prog:
+                cur_name, _ = identify_tamperer(cur_prog)
+                cur_name = cur_name or cur_prog
+                cur_path = progid_to_path(cur_prog)
+            bl_name = "无记录"
+            if bl_main:
+                bl_name, _ = identify_tamperer(bl_main)
+                bl_name = bl_name or bl_main
+
+            cfg = self.baseline_mgr.config
+            locked_cfg = cfg.get("locked_defaults", {}) or {}
+            pt = self.monitor.persistent_tracker if self.monitor else None
+            user_locked = ext in locked_cfg
+            prog_locked = bool(pt) and (ext in pt._locked_exts or ext in pt._persistent_exts)
+            unlocked_ob = bool(pt) and ext in pt._unlocked_exts
+            if user_locked:
+                lock_txt = "已锁定（用户锁定默认方式）"
+            elif prog_locked:
+                lock_txt = "已锁定（程序锁定/持续篡改观察中）"
+            elif unlocked_ob:
+                lock_txt = "已解锁（高频观察期）"
+            else:
+                lock_txt = "未锁定"
+            # 关联状态用真实 7 位置检测结果判定（仅对比 userchoice 会在
+            # "UserChoice 无 + HKLM 级关联"时误报不一致）
+            try:
+                _mism = self.engine.check_extension(ext)
+                _mism_real = [m for m in _mism if m[0] != "new_progid_command"]
+                same = not _mism_real
+            except Exception:
+                same = True
+            diff_txt = "一致" if same else "不一致 ⚠"
+
+            tk.Label(win, text=f"默认方式（基准）：{bl_name}", font=("微软雅黑", 10),
+                     bg=self.C["bg"], fg=self.C["text"], anchor="w").pack(fill="x", padx=16, pady=(8, 1))
+            tk.Label(win, text=f"当前方式：{cur_name}", font=("微软雅黑", 10),
+                     bg=self.C["bg"], fg=(self.C["text"] if same else self.C["error"]),
+                     anchor="w").pack(fill="x", padx=16, pady=1)
+            if cur_path:
+                tk.Label(win, text=f"程序路径：{cur_path}", font=("微软雅黑", 8),
+                         bg=self.C["bg"], fg=self.C["text2"], anchor="w", wraplength=560,
+                         justify="left").pack(fill="x", padx=16)
+            tk.Label(win, text=f"关联状态：{diff_txt} ｜ 锁定状态：{lock_txt}",
+                     font=("微软雅黑", 10, "bold"),
+                     bg=self.C["bg"], fg=(self.C["success"] if same else self.C["error"]),
+                     anchor="w").pack(fill="x", padx=16, pady=(4, 2))
+
+            # ---- 7 位置明细（滚动文本） ----
+            tk.Label(win, text="7 个保护位置状态", font=("微软雅黑", 10, "bold"),
+                     bg=self.C["bg"], fg=self.C["text"], anchor="w").pack(fill="x", padx=16, pady=(6, 2))
+            txt_frame = tk.Frame(win, bg=self.C["bg"])
+            txt_frame.pack(fill="both", expand=True, padx=16)
+            detail = tk.Text(txt_frame, font=("Consolas", 9), wrap="word",
+                             bg=self.C["btn"], fg=self.C["text"], relief="flat",
+                             highlightthickness=0, state="disabled")
+            sb = tk.Scrollbar(txt_frame, orient="vertical", command=detail.yview)
+            detail.configure(yscrollcommand=sb.set)
+            detail.pack(side="left", fill="both", expand=True)
+            sb.pack(side="right", fill="y")
+            try:
+                win._wheel_text = detail  # 详情窗口滚轮只滚动本窗口，不带动主界面
+            except Exception:
+                pass
+
+            # 逐位置读取当前值（复用检测逻辑的读取方式）
+            def read_cur(key, bl_item):
+                if key in ("userchoice_progid", "userchoice_hash"):
+                    uc_path_fixed = f"{USERCHOICE_BASE}\\{ext}\\UserChoice"
+                    uc_name = "ProgId" if key == "userchoice_progid" else "Hash"
+                    try:
+                        v, t = reg_read_value(HKCU, uc_path_fixed, uc_name)
+                    except Exception:
+                        return None, None
+                    return v, t
+                root_name = bl_item.get("root")
+                root = _get_root(str(root_name)) if root_name else None
+                if root is None:
+                    root = _get_root(_key_root_name(key))
+                path = bl_item.get("path", "")
+                name = bl_item.get("name", "")
+                try:
+                    if str(root_name) == "HKCR" and HKCU_REMAPPED:
+                        return read_hkcr_effective(path, name)[0], None
+                    if root is None or not path:
+                        return None, None
+                    return reg_read_value(root, path, name)
+                except Exception:
+                    return None, None
+
+            detail.config(state="normal")
+            detail.delete("1.0", "end")
+            for key, bl_item in list(bl.items()):
+                if key == "new_progid_command" or not isinstance(bl_item, dict):
+                    continue
+                label = ProtectionEngine.ITEM_LABELS.get(key, key)
+                bl_val = bl_item.get("value")
+                if bl_item.get("read_ok", True) is False:
+                    detail.insert("end", f"● {label}\n  基准：读取失败（权限不足/重映射盲区）\n", "warn")
+                    continue
+                cur_val, cur_type = read_cur(key, bl_item)
+                bl_txt = "（无）" if bl_val is None else str(bl_val)
+                cur_txt = "（无）" if cur_val is None else str(cur_val)
+                m = "一致" if bl_val == cur_val else "不一致 ⚠"
+                tag = "ok" if bl_val == cur_val else "bad"
+                detail.insert("end", f"● {label}\n", "bold")
+                detail.insert("end", f"  基准：{bl_txt}\n  当前：{cur_txt}\n", "info")
+                detail.insert("end", f"  状态：{m}\n", tag)
+            # 新 ProgId 植入命令检测
+            npc = bl.get("new_progid_command")
+            if npc:
+                detail.insert("end", f"● 新 ProgId 植入命令\n  {str(npc)[:200]}\n", "bad")
+
+            # ---- 更改记录（最近 10 条） ----
+            detail.insert("end", "\n──── 更改记录（最近 10 条） ────\n", "bold")
+            try:
+                records = self.change_history.get_records(limit=100000)
+                mine = [r for r in records if str(r.get("ext", "")).lower() == ext.lower()]
+                mine.sort(key=lambda r: str(r.get("timestamp", "")), reverse=True)
+                if not mine:
+                    detail.insert("end", "（无更改记录）\n", "info")
+                for r in mine[:10]:
+                    ts = str(r.get("timestamp", ""))
+                    tam = str(r.get("tamperer") or "未知")
+                    act = str(r.get("action", ""))
+                    res = str(r.get("result", ""))
+                    detail.insert("end", f"{ts}  [{tam}] {act} → {res}\n", "info")
+            except Exception as e:
+                detail.insert("end", f"读取更改记录失败: {e}\n", "bad")
+            detail.tag_config("bold", foreground=self.C["text"], font=("微软雅黑", 9, "bold"))
+            detail.tag_config("ok", foreground=self.C["success"])
+            detail.tag_config("bad", foreground=self.C["error"])
+            detail.tag_config("warn", foreground=self.C["warn"])
+            detail.tag_config("info", foreground=self.C["text2"])
+            detail.config(state="disabled")
+
+            # ---- 底部操作按钮 ----
+            ops = tk.Frame(win, bg=self.C["bg"])
+            ops.pack(fill="x", padx=16, pady=(8, 12))
+
+            def _lock_current():
+                try:
+                    target = cur_path if cur_path else cur_prog
+                    if not target:
+                        self._append_log(f"{ext} 当前为系统默认，请用「锁定为其他程序」", "warn")
+                        return
+                    if ext.lower() in getattr(self, "_lock_unlockable_exts", set()):
+                        self._append_log(f"{ext} 属于系统/可执行类，不支持锁定", "warn")
+                        return
+                    self._lock_ext_lock_path(ext, target)
+                    self._append_log(f"{ext} 已锁定为 {target}", "success")
+                    win.destroy()
+                    self._defapps_load()
+                except Exception as e:
+                    self._append_log(f"锁定失败: {e}", "error")
+
+            def _unlock():
+                try:
+                    if ext not in locked_cfg:
+                        self._append_log(f"{ext} 当前未锁定", "warn")
+                        return
+                    del locked_cfg[ext]
+                    self.baseline_mgr.save_config()
+                    try:
+                        self.baseline_mgr.update_extension(ext, reason="详情页解锁")
+                    except Exception as e:
+                        logger.warning(f"详情页解锁 {ext} 基准同步失败: {e}")
+                    if pt:
+                        try:
+                            pt._locked_exts.discard(ext)
+                            pt._persistent_exts.discard(ext)
+                            pt._lock_count.pop(ext, None)
+                        except Exception:
+                            pass
+                    self._append_log(f"已解除 {ext} 锁定，恢复普通保护", "success")
+                    win.destroy()
+                    self._defapps_load()
+                except Exception as e:
+                    self._append_log(f"解锁失败: {e}", "error")
+
+            tk.Button(ops, text="锁定为当前程序", command=_lock_current, font=("微软雅黑", 9),
+                      bg=self.C["accent"], fg="#0B2B44", relief="flat", cursor="hand2",
+                      padx=12, pady=4).pack(side="left", padx=(0, 8))
+            tk.Button(ops, text="解除锁定", command=_unlock, font=("微软雅黑", 9),
+                      bg="#D84A3B", fg="#FFFFFF", relief="flat", cursor="hand2",
+                      padx=12, pady=4).pack(side="left", padx=(0, 8))
+            tk.Button(ops, text="关闭", command=win.destroy, font=("微软雅黑", 9),
+                      bg=self.C["btn"], fg=self.C["text"], relief="flat", cursor="hand2",
+                      padx=12, pady=4).pack(side="right")
+        except Exception as e:
+            self._append_log(f"打开扩展名详情失败: {e}", "error")
 
     def _defapps_export(self):
         """导出默认应用清单为 CSV"""
@@ -11004,8 +11395,9 @@ class MainWindow:
             if key in ("userchoice_progid", "hkcr_ext", "hkcu_ext", "hklm_ext") and cur_val:
                 _tamperer_for_whitelist, _ = identify_tamperer(cur_val)
                 break
-        # 检查扩展名白名单
-        if ext.lower() in [e.lower() for e in whitelist_exts]:
+        # 检查扩展名白名单（统一带点规范化比较，兼容历史无点存量）
+        _wl_norm = {str(e).lower() if str(e).startswith(".") else "." + str(e).lower() for e in whitelist_exts}
+        if ext.lower() in _wl_norm:
             self.baseline_mgr.update_extension(ext)
             self.engine.clear_cooldown(ext)
             self.engine.allowed_this_cycle.add(ext)
