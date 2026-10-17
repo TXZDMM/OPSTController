@@ -484,6 +484,25 @@ class ProtectionEngine:
             uc_baseline_none and cur_uc_progid is not None
             and hkcr_default is not None and cur_uc_progid == hkcr_default
         )
+        # 基线无 UserChoice + 当前有：不能直接判"从无到有篡改"——正常用户的默认应用
+        # 选择同样表现为"从无到有"（出厂/旧基线的 UserChoice 是 SYSTEM 视角快照，
+        # 读不到用户 FileExts，10-17 实锤：视角统一后把 405 项正常 UserChoice 全判
+        # 篡改→疯狂恢复→火绒拦截）。改为与基线"关联 ProgId"（ext 位置基准值）比对：
+        # 一致=正常选择豁免；不一致=真劫持（如迅雷 xmp vs 基线 PotPlayer）；基线无
+        # 任何 ProgId=无法判定，视为正常（不自动恢复，防误伤用户正常设置）。
+        uc_is_normal_choice = False
+        if uc_baseline_none and cur_uc_progid is not None and not uc_is_system_default:
+            _bl_assoc = None
+            for _k in ("hkcr_ext", "hklm_ext", "hkcu_ext"):
+                _it = bl.get(_k)
+                if _it and _it.get("value"):
+                    _bl_assoc = _it["value"]
+                    break
+            if _bl_assoc:
+                uc_is_normal_choice = (cur_uc_progid == _bl_assoc)
+            else:
+                # 基线无任何关联 ProgId：无法判定，视为正常不自动恢复
+                uc_is_normal_choice = True
 
         mismatches = []
         cur_uc_progid_for_hash = reg_read_value(HKCU, uc_path, "ProgId")[0]
@@ -504,7 +523,7 @@ class ProtectionEngine:
                 if key not in ("userchoice_progid", "userchoice_hash"):
                     continue
 
-            if uc_is_system_default and key in ("userchoice_progid", "userchoice_hash"):
+            if (uc_is_system_default or uc_is_normal_choice) and key in ("userchoice_progid", "userchoice_hash"):
                 continue
 
             if key == "userchoice_hash" and uc_progid_matches and bl_uc_progid is not None:

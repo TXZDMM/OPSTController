@@ -1150,7 +1150,12 @@ def snapshot_extension(ext):
     paths = get_extension_paths(ext, prog_id)
     snap = {}
     for key, (root, path, name) in paths.items():
-        if root is HKCR and HKCU_REMAPPED:
+        if key in ("userchoice_progid", "userchoice_hash"):
+            # UserChoice 必须用交互用户句柄快照：SYSTEM 视角读不到用户 FileExts，
+            # 会导致基线 UserChoice 全空，检测时把用户正常默认选择误判为"从无到有
+            # 篡改"→疯狂恢复（10-17 实锤，405 项全报）。与 check_extension 口径统一。
+            val, typ, present, read_ok = reg_probe_value(hkcu_interactive_handle(), path, name)
+        elif root is HKCR and HKCU_REMAPPED:
             # TI 下 HKCR 不含用户 HKCU\Software\Classes 覆盖；必须与
             # check_extension 的合并视图（read_hkcr_effective）口径一致，
             # 否则快照 hkcr_ext 只记 HKLM 部分、检测却比对合并视图，
