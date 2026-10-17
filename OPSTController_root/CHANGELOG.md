@@ -4,6 +4,7 @@
 
 ## 0.8.1 — 当前版本
 
+- 修复：UserChoice 篡改检测/恢复闭环（10-17 实锤：迅雷 xmp 批量植入 26 个扩展名→备份后仍报→静默恢复假成功→监控卡死重启循环）——①**视角统一**：新增 `hkcu_interactive_handle()`，engine 检测/恢复 UserChoice 一律用交互用户句柄（TI 重映射后 star import 的 HKCU 常量仍指向 SYSTEM 的 .DEFAULT，读不到用户 FileExts，导致 UserChoice 篡改永远漏报、只报附属 new_progid_command）；②**盲区检测**：基线 UserChoice read_ok=False（快照读不到）时不再跳过检测，当前出现 UserChoice 值即报"从无到有"劫持；③**盲区恢复**：基线不可信时不再"跳过恢复"，改为直接删除当前劫持 UserChoice 键回退 HKCR 基准（规避 Hash 写回无效）；④**new_progid_command 真正恢复**：删除新 ProgId（xmp.*）的 shell\open\command 命令值，不再"随ProgId恢复失效"跳过（该差异永不消除→循环）；⑤**验证提速**：verify_points [0.3,1.5,3.0]→[0.2,0.8]、批量静默恢复 max_retries 5→3，防止批量恢复串行验证拖死监控线程（30 秒无响应自动重启）
 - 修复：Shell 实际采纳校验修正——`AssocQueryStringW` 的 ASSOCSTR 常量由 9(DDEAPPLICATION，返回应用短名如 NOTEPAD/PotPlayerMini64) 改为 2(ASSOCSTR_EXECUTABLE，返回实际可执行文件路径)，并与基线 ProgId 解析出的 exe 路径（`progid_to_path` + `expandvars` 展开环境变量）比对：相等=通过保持、不等=未采纳转降级、期望无 exe 路径=无法判定不降级。消除 .amv 等"实际=PotPlayerMini64 期望=PotPlayerMini64.amv"形态不同导致的误判"未采纳"而误删有效关联（实测 .txt/.amv 均正确通过）
 - 修复：批量篡改重复触发——同一 ProgId/虚拟分组首次判定后（record_change 已写入 `_batch_progids`），后续进入的扩展名不再重复完整批量流程（弹窗/全位置强锁定/进程打击/加时），改为静默恢复并记日志；实测启动后 xmp 批量植入 26 个扩展名：首轮处理后 .ram/.rmvb/.rpm/.rt/.smi 等全部走"批量分组已处理,静默恢复"，Shell 校验全部通过，无重复弹窗
 - 修复：全量扫描单扩展名异常隔离——`scan_all` 对每个 `check_extension` 包 try/except，个别扩展名读取异常仅记日志跳过，不再中断整体扫描，保证「备份当前」/深层扫描必能完成并给出成功/无差异结果反馈（消除"只显示正在扫描、无成功失败反馈"）

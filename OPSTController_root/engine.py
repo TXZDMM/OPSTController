@@ -475,8 +475,11 @@ class ProtectionEngine:
 
         hkcr_default = read_hkcr_effective(ext, "")[0]
         uc_path = f"{USERCHOICE_BASE}\\{ext}\\UserChoice"
-        cur_uc_progid = reg_read_value(HKCU, uc_path, "ProgId")[0]
-        cur_uc_hash = reg_read_value(HKCU, uc_path, "Hash")[0]
+        # UserChoice 必须用交互用户句柄读：star import 的 HKCU 在 TI 重映射后仍是
+        # SYSTEM 的 .DEFAULT（无 FileExts），读不到用户真实 UserChoice（10-17 实锤）
+        _uhkcu = hkcu_interactive_handle()
+        cur_uc_progid = reg_read_value(_uhkcu, uc_path, "ProgId")[0]
+        cur_uc_hash = reg_read_value(_uhkcu, uc_path, "Hash")[0]
         uc_is_system_default = (
             uc_baseline_none and cur_uc_progid is not None
             and hkcr_default is not None and cur_uc_progid == hkcr_default
@@ -494,8 +497,12 @@ class ProtectionEngine:
 
             if not bl_item.get("read_ok", True):
                 # 快照时该位置读取失败（权限不足/重映射盲区，root='?' 或 read_ok=False），
-                # 基准值本身不可信：跳过检测，避免把"读不到"误报为"被篡改"
-                continue
+                # 基准值本身不可信：跳过检测，避免把"读不到"误报为"被篡改"。
+                # 例外：UserChoice 类——即使基线读不到（=基准认为无 UserChoice），
+                # 只要当前出现 UserChoice 值就属于"从无到有"的关联劫持（如迅雷 xmp 植入），
+                # 必须报差异，否则只报附属 new_progid_command 且恢复又跳过，形成死循环。
+                if key not in ("userchoice_progid", "userchoice_hash"):
+                    continue
 
             if uc_is_system_default and key in ("userchoice_progid", "userchoice_hash"):
                 continue
@@ -506,10 +513,11 @@ class ProtectionEngine:
             root_name = bl_item.get("root")
             if key in ("userchoice_progid", "userchoice_hash"):
                 # UserChoice 路径固定；基线键不存在时 root='?'，此前会被整体跳过，
-                # 导致"从无到有"的 UserChoice 篡改永远检测不到。这里固定读取。
+                # 导致"从无到有"的 UserChoice 篡改永远检测不到。这里固定读取，
+                # 且用交互用户句柄（TI 重映射后 HKCU 常量指向 SYSTEM 读不到用户）。
                 uc_path_fixed = f"{USERCHOICE_BASE}\\{ext}\\UserChoice"
                 uc_name = "ProgId" if key == "userchoice_progid" else "Hash"
-                cur_val, cur_type = reg_read_value(HKCU, uc_path_fixed, uc_name)
+                cur_val, cur_type = reg_read_value(hkcu_interactive_handle(), uc_path_fixed, uc_name)
             else:
                 if root_name is None:
                     continue
@@ -643,7 +651,31 @@ class ProtectionEngine:
         }
         for key in sorted(recover_set, key=lambda k: _RECOVER_ORDER.get(k, 9)):
             if key == "new_progid_command":
-                details.append("新ProgId命令:已随ProgId恢复失效")
+                # 真正删除新 ProgId 的命令值（xmp.* 独立 ProgId 键），否则该差异
+                # 永不消除→每次检测都报→恢复循环+监控卡死。cur_val 形如
+                # "HKCR xmp.ass -> cmd" / "HKLM xmp.ass -> cmd"
+                _nm = next((m for m in mismatches if m[0] == "new_progid_command"), None)
+                _parsed = False
+                if _nm and _nm[2]:
+                    try:
+                        _head = str(_nm[2]).split(" -> ", 1)[0]
+                        _rt_s, _pid = _head.split(" ", 1)
+                        _rt = {"HKCR": HKCR, "HKLM": HKLM, "HKCU": HKCU}.get(_rt_s.strip())
+                        _pid = _pid.strip()
+                        if _rt is not None and _pid:
+                            _cmd_path = f"{_pid}\\shell\\open\\command"
+                            try:
+                                winreg.DeleteValue(winreg.OpenKey(_rt, _cmd_path, 0, winreg.KEY_SET_VALUE), "")
+                                details.append(f"新ProgId命令:已删除({_rt_s.strip()} {_pid})")
+                                success += 1
+                            except OSError:
+                                details.append(f"新ProgId命令:删除失败({_pid})")
+                                fail += 1
+                            _parsed = True
+                    except Exception:
+                        _parsed = False
+                if not _parsed:
+                    details.append("新ProgId命令:无法定位，跳过(随ProgId恢复失效)")
                 continue
 
             if key in ("userchoice_progid", "userchoice_hash"):
@@ -652,9 +684,18 @@ class ProtectionEngine:
                     bl_progid = bl.get("userchoice_progid", {})
                     bl_hash = bl.get("userchoice_hash", {})
                     if not (bl_progid.get("read_ok", True) and bl_hash.get("read_ok", True)):
-                        # 基准 UserChoice 读取失败（盲区）：不能盲目写入可能错误的基准值
-                        fail += 2
-                        details.append("UserChoice:基准读取失败(盲区)，无法确认基准值，跳过恢复")
+                        # 基准 UserChoice 读取失败（盲区）：基准认为"无 UserChoice"。
+                        # 此时若当前存在 UserChoice（检测已报），说明是"从无到有"的
+                        # 关联劫持（如迅雷 xmp 植入）——直接删除当前 UserChoice 键回退
+                        # ext 默认（HKCR=基准 ProgId），而不是盲目写入可能错误的基准值，
+                        # 也避免"跳过恢复"导致差异永久存在→监控循环卡死。
+                        del_ok, del_method = force_delete_userchoice(ext)
+                        if del_ok:
+                            success += 2
+                            details.append(f"UserChoice:基线盲区,已删除当前劫持键({del_method})")
+                        else:
+                            fail += 2
+                            details.append(f"UserChoice:删除失败({del_method})")
                         continue
                     has_progid = bl_progid.get("value") is not None
                     has_hash = bl_hash.get("value") is not None
@@ -675,7 +716,7 @@ class ProtectionEngine:
                         # 无效被删键）时才删除键回退 ext 默认。（原实现先删键再重建，
                         # 删除瞬间系统回退 ext 默认——可能是被篡改值，短暂暴露）
                         try:
-                            kh = winreg.CreateKeyEx(HKCU, uc_path, 0, KEY_ALL_ACCESS_64)
+                            kh = winreg.CreateKeyEx(hkcu_interactive_handle(), uc_path, 0, KEY_ALL_ACCESS_64)
                             if has_progid:
                                 winreg.SetValueEx(kh, "ProgId", 0, bl_progid["type"], bl_progid["value"])
                                 uc_parts.append("ProgId已恢复")
@@ -697,8 +738,8 @@ class ProtectionEngine:
                             # 检测到未生效 → 删除键回退 ext 默认（ext 位置已随
                             # has_progid_change 加入 recover_set 恢复为基准）。
                             try:
-                                v_progid, _ = reg_read_value(HKCU, uc_path, "ProgId")
-                                v_hash, _ = reg_read_value(HKCU, uc_path, "Hash")
+                                v_progid, _ = reg_read_value(hkcu_interactive_handle(), uc_path, "ProgId")
+                                v_hash, _ = reg_read_value(hkcu_interactive_handle(), uc_path, "Hash")
                                 if has_progid and (v_progid != bl_progid["value"] or not v_hash):
                                     raise OSError("UserChoice写入被Windows校验拒绝(Hash无效)")
                             except OSError:
@@ -1464,7 +1505,8 @@ class MonitorThread(threading.Thread):
         total_fail = 0
         all_details = []
         verified = False
-        verify_points = [0.3, 1.5, 3.0]  # 秒
+        verify_points = [0.2, 0.8]  # 秒；原[0.3,1.5,3.0]串行验证在批量恢复(20+扩展名)
+                                     # 时拖死监控线程(30秒无响应判定卡死自动重启)，缩短验证间隔
 
         for attempt in range(max_retries):
             s, f, dets = self.engine.recover_extension(ext, mismatches)
@@ -1631,7 +1673,7 @@ class MonitorThread(threading.Thread):
             # 不再重复触发完整流程（避免"改一次弹 20 多个"），仅静默恢复当前扩展名。
             # record_change 首次判定时已把 cur_progid 加入 _batch_progids。
             if cur_progid in self.persistent_tracker._batch_progids:
-                s, f, dets, verified = self._recover_with_verify(ext, mismatches, max_retries=5)
+                s, f, dets, verified = self._recover_with_verify(ext, mismatches, max_retries=3)
                 if verified:
                     log_event(ext, "恢复", "成功", "批量分组已处理,静默恢复(已验证)")
                     self.log_callback(f"{ext} 已静默恢复（该批量分组此前已处理，不重复弹窗）", "info")

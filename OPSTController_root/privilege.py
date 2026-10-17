@@ -986,6 +986,18 @@ def remap_hkcu_to_interactive_user():
         return False
 
 
+def hkcu_interactive_handle():
+    """返回指向交互用户的 HKCU 句柄：TI/SYSTEM 下已重映射则返回重映射句柄，
+    否则返回默认 HKEY_CURRENT_USER。engine/baseline 等模块检测、恢复
+    UserChoice 时必须统一用本函数取句柄——star import 拷贝的 HKCU 常量
+    在重映射后仍是旧值（SYSTEM 的 .DEFAULT，读不到交互用户 FileExts），
+    导致 UserChoice 篡改检测/恢复全部失效（10-17 实锤：get_prog_id 读到
+    xmp.ass 而 check_extension 读 UserChoice=None，只报附属 new_progid_command）。"""
+    if HKCU_REMAPPED:
+        return HKCU
+    return winreg.HKEY_CURRENT_USER
+
+
 def _get_sid_string(sid_string):
     """将SID字符串转为PSID"""
     advapi32 = ctypes.WinDLL('advapi32', use_last_error=True)
@@ -2503,6 +2515,7 @@ def enable_all_privileges():
 
 __all__ = [
     'HKCU_REMAPPED',
+    'hkcu_interactive_handle',
     '_ACCESS_SYSTEM_SECURITY',
     '_AdjustTokenPrivileges',
     '_ConvertStringSDToSD',
