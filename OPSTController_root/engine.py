@@ -217,10 +217,15 @@ def assoc_friendly_name(prog_id):
 
 
 def shell_resolved_progid(ext):
-    """用 Shell API AssocQueryStringW 查系统为扩展名实际解析的 ProgId。
+    """用 Shell API AssocQueryStringW 查系统为扩展名实际解析的可执行文件路径。
     报告2建议2：恢复写回后，注册表 7 位置字符串一致不等于 Shell 真采纳了恢复后的
-    ProgId；用此 API 问 Shell"这个扩展名现在实际用哪个 ProgId 打开"，消除"只比对
-    ProgId 字符串就报成功"的假阳性。失败返回 None（调用方按无法判定处理，不阻断）。"""
+    ProgId；用此 API 问 Shell"这个扩展名现在实际用哪个程序打开"。
+    注意：ASSOCSTR_PROGID 并无官方枚举值（AssocQueryStringW 不支持直接查 ProgId），
+    实测 ASSOCSTR=9(DDEAPPLICATION) 返回的是 DDE 应用短名（如 NOTEPAD / PotPlayerMini64），
+    与 ProgId（如 txtfile / PotPlayerMini64.amv）形态不同，直接比对必然误判"未采纳"。
+    改用 ASSOCSTR=2(ASSOCSTR_EXECUTABLE) 返回实际可执行文件路径（如 C:\\...\\NOTEPAD.EXE），
+    与基线 ProgId 解析出的 exe 路径比对，能真实反映 Shell 采纳结果。失败返回 None
+    （调用方按无法判定处理，不阻断）。"""
     try:
         import ctypes
         from ctypes import wintypes
@@ -231,8 +236,8 @@ def shell_resolved_progid(ext):
         _AQ.restype = ctypes.HRESULT
         buf = ctypes.create_unicode_buffer(512)
         length = wintypes.DWORD(512)
-        # ASSOCF_NONE=0, ASSOCSTR_PROGID=9（查询扩展名实际关联的 ProgId）
-        if _AQ(0, 9, ext, None, buf, ctypes.byref(length)) == 0:
+        # ASSOCF_NONE=0, ASSOCSTR_EXECUTABLE=2（查询 Shell 实际解析的可执行文件路径）
+        if _AQ(0, 2, ext, None, buf, ctypes.byref(length)) == 0:
             v = buf.value.strip()
             return v if v else None
         return None
@@ -955,13 +960,19 @@ class ProtectionEngine:
         """
         全量扫描所有受保护扩展名。
         返回 dict: ext -> mismatches list
+        单扩展名检查异常时跳过并记日志，不中断整体扫描（保证备份当前/深层扫描
+        必定能完成并给用户结果反馈，不会因个别扩展名读取异常而"卡住/无反馈"）。
         """
         results = {}
         exts = self.baseline.get_protected_extensions()
         for ext in exts:
-            mismatches = self.check_extension(ext)
-            if mismatches:
-                results[ext] = mismatches
+            try:
+                mismatches = self.check_extension(ext)
+                if mismatches:
+                    results[ext] = mismatches
+            except Exception as e:
+                log_event("SYSTEM", "扫描", "跳过", f"{ext} 检查异常: {e}")
+                continue
         return results
 
     def deep_scan(self):
@@ -1487,25 +1498,37 @@ class MonitorThread(threading.Thread):
         # === 报告2建议2：Shell 实际解析校验（消除"只比对 ProgId 字符串就报成功"）===
         # 注册表 7 位置回读一致，不等于 Shell 真的采纳了恢复后的 ProgId（如 UserChoice
         # Hash 失效被 Shell 忽略、HKCR 合并视图下写了但未生效）。用 AssocQueryStringW
-        # 问 Shell 实际解析的 ProgId，与基准期望比对：采纳→保持；未采纳→转降级路径
-        # (handle_uc_hash_expiry：删 UserChoice + HKCR 默认写回 + OpenWithProgids 补基准)
-        # 并记日志。校验本身失败/读不到不阻断主流程。
+        # 问 Shell 实际解析的可执行文件路径，与基线 ProgId 解析出的 exe 路径比对：
+        # 采纳→保持；未采纳→转降级路径 (handle_uc_hash_expiry：删 UserChoice + HKCR
+        # 默认写回 + OpenWithProgids 补基准)。比对失败/读不到不阻断主流程。
         if verified:
             try:
                 _exp_bl = self.engine.baseline.baseline.get(ext, {}) or {}
                 _exp_progid = ((_exp_bl.get("userchoice_progid", {}) or {}).get("value")
                                or (_exp_bl.get("hkcr_ext", {}) or {}).get("value"))
-                _shell_pid = shell_resolved_progid(ext)
-                if _shell_pid and _exp_progid:
-                    if _shell_pid.strip().lower() == str(_exp_progid).strip().lower():
-                        log_event(ext, "恢复", "Shell校验", f"通过 实际解析ProgId={_shell_pid}")
+                _shell_exe = shell_resolved_progid(ext)
+                if _shell_exe and _exp_progid:
+                    # 期望 ProgId → 实际 exe 路径；解析失败（如 AppX ProgId 无
+                    # shell\open\command）则无法判定，不降级（避免误删有效关联）
+                    _exp_exe = progid_to_path(_exp_progid)
+                    if _exp_exe:
+                        # 命令值可能含 %SystemRoot% 等环境变量，Shell 返回的是展开路径，
+                        # 必须 expandvars + strip 后比较，否则 %SystemRoot%\... vs C:\windows\...
+                        # 形态不同导致误判"未采纳"
+                        _exp_exe = os.path.expandvars(str(_exp_exe)).strip()
+                        if _shell_exe.strip().lower() == _exp_exe.lower():
+                            log_event(ext, "恢复", "Shell校验",
+                                      f"通过 实际exe={_shell_exe} 期望exe={_exp_exe}")
+                        else:
+                            log_event(ext, "恢复", "Shell校验",
+                                      f"未采纳 实际exe={_shell_exe} 期望exe={_exp_exe}(ProgId={_exp_progid})，转降级路径")
+                            self.engine.handle_uc_hash_expiry(ext)
                     else:
                         log_event(ext, "恢复", "Shell校验",
-                                  f"未采纳 实际解析={_shell_pid} 期望={_exp_progid}，转降级路径")
-                        self.engine.handle_uc_hash_expiry(ext)
+                                  f"无法判定(期望ProgId={_exp_progid}无exe路径)，仅记录不降级")
                 else:
                     log_event(ext, "恢复", "Shell校验",
-                              f"无法判定(实际={_shell_pid} 期望={_exp_progid})，仅记录不降级")
+                              f"无法判定(实际={_shell_exe} 期望={_exp_progid})，仅记录不降级")
             except Exception as _e:
                 log_event(ext, "恢复", "Shell校验", f"校验异常(不阻断): {_e}")
 
@@ -1604,6 +1627,18 @@ class MonitorThread(threading.Thread):
 
         # 批量篡改：同一ProgId改多个扩展名 → 强终止进程 + 锁定所有相关扩展名 + 持续模式
         if is_batch and cur_progid:
+            # 该分组已判定过批量篡改（首轮已锁定/打击/弹窗）：后续新扩展名进入时
+            # 不再重复触发完整流程（避免"改一次弹 20 多个"），仅静默恢复当前扩展名。
+            # record_change 首次判定时已把 cur_progid 加入 _batch_progids。
+            if cur_progid in self.persistent_tracker._batch_progids:
+                s, f, dets, verified = self._recover_with_verify(ext, mismatches, max_retries=5)
+                if verified:
+                    log_event(ext, "恢复", "成功", "批量分组已处理,静默恢复(已验证)")
+                    self.log_callback(f"{ext} 已静默恢复（该批量分组此前已处理，不重复弹窗）", "info")
+                else:
+                    log_event(ext, "恢复", "失败", f"批量分组静默恢复未通过: {';'.join(dets) if dets else '未知'}")
+                    self.log_callback(f"{ext} 静默恢复未通过: {'; '.join(dets) if dets else '未知'}", "warn")
+                return
             batch_exts = self.persistent_tracker.get_batch_exts(cur_progid)
             # 检查用户是否同意过其中任意一个扩展名
             any_allowed = any(e in self.engine.allowed_this_cycle for e in batch_exts)
