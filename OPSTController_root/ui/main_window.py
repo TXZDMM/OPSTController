@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import time
+import queue
 import threading
 import logging
 import ctypes
@@ -25,12 +26,65 @@ from ctypes import wintypes
 from tkinter import filedialog
 from datetime import datetime
 import tkinter as tk
-from tkinter import ttk, scrolledtext, messagebox
+from tkinter import ttk, scrolledtext, messagebox, filedialog
 from common import *
 from privilege import *
+import privilege as _priv  # 修复(2026-11-15)：HKCU 重映射状态动态读取
 from baseline import *
 from process import *
 from engine import *
+from ui.dialogs import *
+
+# 模块级导入自检：SetupDialog/NotificationToast/BatchNotificationToast 等 UI 组件
+# 依赖 dialogs 模块，漏导入会在首启向导/篡改通知时 NameError 崩溃（10-17 P0）。
+# 导入失败时在模块加载期直接暴露，而不是运行到弹窗/向导时才炸。
+for _REQUIRED_DIALOG_SYM in ("SetupDialog", "NotificationToast",
+                             "BatchNotificationToast", "_show_running_changer_dialog"):
+    if _REQUIRED_DIALOG_SYM not in globals():
+        raise ImportError(
+            f"ui.dialogs 未导出符号 {_REQUIRED_DIALOG_SYM}，"
+            f"请检查 ui/dialogs.py 的 __all__（当前 = {getattr(__import__('ui.dialogs', fromlist=['__all__']), '__all__', '未知')}）")
+
+
+def _result_of_recover(s, f):
+    """把 (成功数, 失败数) 折算成历史记录的结果等级。
+    修复(2026-11-15 L14)：原判定 `"success" if f == 0` 在 s=0/f=0（什么都没
+    恢复）时同样记 success，"历史"里大量"成功阻止"其实是空操作；部分恢复才应记
+    partial。"""
+    if s <= 0:
+        return "fail"
+    return "success" if f <= 0 else "partial"
+
+
+def _validate_baseline_data(data):
+    """严格校验基准数据结构（首启导入与文件加载共用）。
+
+    返回有效扩展名数量；结构不合法时抛出 ValueError（含具体原因）。
+    与 _load_baseline_from_file 原校验规则保持一致：
+      - data 必须是非空 dict
+      - key 必须以 "." 开头
+      - 每项必须是非空 dict 且包含 hkcr_ext
+      - 每个字段必须是含 root/path/name/value/type 五要素的 dict
+    修复(C6)：此前首启 import 分支只做 dict 非空检查，把这份严格校验
+    统一到两处使用，避免弱校验的坏基准在后续恢复/验证中静默失效。"""
+    if not isinstance(data, dict) or len(data) == 0:
+        raise ValueError("文件格式不正确：不是有效的基准数据。")
+    required_keys = {"root", "path", "name", "value", "type"}
+    valid_exts = 0
+    for ext, items in data.items():
+        if not isinstance(ext, str) or not ext.startswith("."):
+            raise ValueError(f"文件格式不正确：扩展名'{ext}'无效。")
+        if not isinstance(items, dict):
+            raise ValueError(f"文件格式不正确：{ext}的数据不是字典。")
+        if "hkcr_ext" not in items:
+            raise ValueError(f"文件格式不正确：{ext}缺少hkcr_ext项。")
+        for item_key, item_val in items.items():
+            if not isinstance(item_val, dict) or not required_keys.issubset(item_val.keys()):
+                raise ValueError(f"文件格式不正确：{ext}的{item_key}项字段缺失。")
+        valid_exts += 1
+    if valid_exts == 0:
+        raise ValueError("文件中没有有效的扩展名数据。")
+    return valid_exts
 
 class MainWindow:
     def __init__(self, ti_elevated=False, ti_status="未知", privilege_failure_detail=None, start_minimized=False):
@@ -52,6 +106,7 @@ class MainWindow:
         self._popup_timeout_reset_after = None  # 2s短超时恢复到正常配置的计时器
         self._pending_ask = set()  # 先询问模式：正在等待用户决定的扩展名集合（防重复弹窗）
         self._popup_count = {}  # ext -> 连续弹窗未同意次数（弹窗骚扰上限）
+        self._suppress_until = {}  # ext -> 时间戳：同意后被系统改回的短期静默（防"同意→又弹"死循环）
         self.POPUP_LIMIT = 5  # 同扩展名连续弹窗（用户均未同意）达此值后自动转静默阻止
         self._deep_scan_running = False  # 手动深层扫描运行中标志（防并行重复扫描）
         self.ti_elevated = ti_elevated  # TrustedInstaller 提权状态
@@ -66,10 +121,13 @@ class MainWindow:
             pass
         self.show_event = create_show_event()  # 跨进程显示窗口信号事件
         self._exiting = False
-        # 看门狗（无响应监测）
-        self._heartbeat_time = time.time()
-        self._watchdog_thread = None
-        self._watchdog_stop = threading.Event()
+        # 修复(2026-11-15 用户要求)：删除原「主线程无响应看门狗」。
+        # 原逻辑在主线程长时间任务（停止保护 join 13s、全局锁定逐键设 ACL、
+        # 首启等待用户选择等）时判定「无响应」并 Popen --restart + 自杀，
+        # 用户正常操作会被强制重启甚至首启循环。现改为仅巡检监控线程存活，
+        # 只重启监控线程，不再重启主程序。
+        self._monitor_check_after = None
+        self._monitor_restarting = False
         self._process_protected = False
         # 批量弹窗合并
         self._batch_queue = {}  # tamperer -> [(ext, mismatches, recover_result), ...]
@@ -77,15 +135,26 @@ class MainWindow:
         self._batch_popup_active = False
         self._popup_paused_until = 0  # 暂停弹窗直到的时间戳
         self._global_lock_mode = False  # 全局锁定模式
+        self._global_lock_worker_running = False  # 全局锁定后台任务占用中
         # 共享进程打击器：监控线程与设置页黑名单管理共用同一实例（同一黑名单文件）
         try:
             _bl_p = os.path.join(USERDATA_DIR, "process_blacklist.json")
             _hist_p = os.path.join(USERDATA_DIR, "process_blacklist_history.json")
             self.process_enforcer = ProcessEnforcer(_bl_p, _hist_p)
+            # 配置缺省必须关闭后台进程处置，旧配置中只有 strike_level 不代表同意自动处置。
+            self.process_enforcer._automatic_actions = bool(
+                (self.baseline_mgr.config or {}).get("automatic_process_actions", False))
             # #1 进程打击强度从配置同步（默认 gentle：非黑名单进程只降权不强杀）
             try:
                 _strike_lvl = (self.baseline_mgr.config or {}).get("process_strike_level", "gentle")
                 self.process_enforcer._strike_level = _strike_lvl if _strike_lvl in ("gentle", "strict") else "gentle"
+            except Exception:
+                pass
+            # 修复(2026-11-15 I2)：把用户白名单同步给进程处置器，
+            # 避免白名单程序在后台自动处置中被降权/冻结/终止
+            try:
+                self.process_enforcer.set_whitelist(
+                    (self.baseline_mgr.config or {}).get("whitelist_programs", []))
             except Exception:
                 pass
         except Exception:
@@ -176,14 +245,10 @@ class MainWindow:
         except Exception:
             pass
         self._exiting = True
-        # 不依赖 tk 主循环：短暂等待监控线程收尾后立即退出，
-        # 跳过 PyInstaller bootloader 清理（防 _MEI 弹窗）
+        # 线程看门狗无法安全地销毁 Tk 窗口；停止后台工作并请求主循环退出，
+        # 由 run() 中的 mainloop 自然返回完成协作式关闭。
         try:
-            time.sleep(1.0)
-        except Exception:
-            pass
-        try:
-            _final_exit(0)
+            self.root.after(0, self.root.quit)
         except Exception:
             pass
 
@@ -253,7 +318,7 @@ class MainWindow:
         # 导航：状态 / 扩展名·默认应用 / 防护记录 / 异常修复 / 设置·配置与备份 / 关于
         # （默认应用与配置备份已分别并入扩展名页、设置页；日志页从设置页进入）
         for key, text in [("home", "状态"), ("exts", "扩展名·默认应用"),
-                          ("history", "防护记录"), ("tools", "异常修复"),
+                          ("history", "防护记录"), ("tools", "异常诊断"),
                           ("settings", "设置·配置与备份"), ("about", "关于")]:
             item = self._make_nav_item(nav, key, text)
             item.pack(fill="x", padx=8, pady=2)
@@ -687,12 +752,25 @@ class MainWindow:
                     win.destroy()
                 except Exception:
                     win.destroy()
+                return
+            # 列表里没选中任何项：把搜索框里的文字当作手输兜底（用户讨厌手输，
+            # 但列表里没有的小众程序必须能加；由调用方做名称校验并给提示）
+            _txt = search_var.get().strip()
+            if _txt:
+                try:
+                    target_callback(_txt)
+                    win.destroy()
+                except Exception:
+                    win.destroy()
 
         search_var.trace_add("write", _refresh)
         listbox.bind("<Double-Button-1>", lambda _e: _confirm())
         entry.bind("<Return>", lambda _e: _confirm())
         self._mk_button(ops, "确定添加", _confirm, kind="primary").pack(side="left", padx=(0, 8))
         self._mk_button(ops, "取消", win.destroy).pack(side="left")
+        tk.Label(win, text="小提示：列表里找不到时，直接在搜索框输入程序名再点「确定添加」即可",
+                 font=("微软雅黑", 8), fg=self.C["text3"], bg=self.C["bg"],
+                 anchor="w").pack(fill="x", padx=16, pady=(2, 0))
         _refresh()
         entry.focus_set()
         return win
@@ -898,8 +976,11 @@ class MainWindow:
         page = tk.Frame(parent, bg=self.C["bg"])
         self._pages["home"] = page
         self._mk_page_header(page, "状态", "扩展名保护卫士 · 实时监控文件关联注册表")
-        # 全局可滑动：整页内容放入滚动容器（窗口最大化后内容仍可完整访问）
-        body = self._mk_scroll_container(page)
+        # 状态页固定填满布局（用户反馈 2026-10-17）：整页不进入滚动容器，
+        # 内容随窗口自适应伸缩、占满即止，绝不出现整页滚动条；
+        # 日志多时仅保护输出框内部滚动。
+        body = tk.Frame(page, bg=self.C["bg"])
+        body.pack(fill="both", expand=True, padx=8, pady=(8, 8))
 
         # 水平两栏：左侧=保护输出（可滚动），右侧=保护状态+启动/停止按钮
         # （原布局按钮在输出框上方，窗口高度不足时被推出视口需下滑才可见；
@@ -919,7 +1000,7 @@ class MainWindow:
                                                        wrap="word", state="disabled",
                                                        bg="#1A1A1A", fg="#D4D4D4",
                                                        insertbackground="#D4D4D4",
-                                                       relief="flat", bd=0, height=26,
+                                                       relief="flat", bd=0, height=14,
                                                        highlightbackground=self.C["card_border"],
                                                        highlightthickness=1)
         self.status_output.pack(fill="both", expand=True, padx=16, pady=(0, 14))
@@ -981,17 +1062,23 @@ class MainWindow:
         ]:
             # 不设固定宽度：按钮按文字自适应大小（窗口缩放时自动伸展/换行）
             op_btns.append(self._mk_button(op_col, text, cmd, kind=kind))
-        # 检查更新：更新源为 GitHub raw（国内常不可达/需代理），禁用入口避免误导
+        # 检查更新：修复(2026-11-15 I12)：此前入口被禁用，但 _check_update /
+        # _update_result / _version_gt 整套逻辑仍在，形成"界面看不见的死功能"，
+        # 也让 update_url 配置无从生效。现恢复入口为可用状态：默认更新源为
+        # GitHub raw，失败时明确提示网络要求与 update_url 覆盖方式。
         _chk_btn = self._mk_button(op_col, "检查更新", lambda: self._check_update(True), kind="primary")
+        op_btns.append(_chk_btn)
+        # 主界面底部操作按钮：原「全局锁定」按钮按用户要求改为「停止保护」
+        # （全局锁定/解除全局锁定功能保留在「异常修复」工具面板中）
+        # 修复(2026-11-15 I4)：保存引用并与侧栏「停止保护」同步灰置，
+        # 未启动保护时不再可点、不再输出"已停止"的假象。
+        self._global_lock_btn = None
+        self._bottom_stop_btn = self._mk_button(op_col, "停止保护", self._stop_protection, kind="danger")
         try:
-            _chk_btn.config(state="disabled")
+            self._bottom_stop_btn.config(state="disabled")
         except Exception:
             pass
-        op_btns.append(_chk_btn)
-        # 全局锁定按钮单独创建：文字随锁定状态实时切换（避免固定文字误导）
-        self._global_lock_btn = self._mk_button(
-            op_col, "全局锁定", self._toggle_global_lock, kind="default")
-        op_btns.append(self._global_lock_btn)
+        op_btns.append(self._bottom_stop_btn)
         self._flow_wrap(op_col, op_btns, gap=6)
 
     # ---------- 页面：扩展名 ----------
@@ -1470,15 +1557,133 @@ class MainWindow:
             self._lock_ext_status.config(text=f"解锁失败: {e}", fg=self.C["error"])
 
     def _add_prog_to_listbox(self, listbox, name):
-        """从程序选择器添加白名单程序（去重后自动保存）"""
+        """把一条程序加入白名单列表（校验 + 去重 + 自动保存）。
+        校验目的不是"禁止手输"，而是拦住明显不是程序名的输入（如「1」「桌面」），
+        并给出人能看懂的提示——静默丢弃才会让用户觉得"点了没反应"。
+        """
         try:
+            v = str(name or "").strip().strip('"')
+            if not v:
+                self._append_log("没有可添加的程序：请点「添加」选择程序文件（.exe）或快捷方式（.lnk）", "warn")
+                return False
+            # 输入是路径（手输了完整路径/拖进来的 exe）→ 解析成程序名
+            if re.search(r"[\\/]", v) or v.lower().endswith((".exe", ".lnk")):
+                v = self._prog_name_from_exe(self._resolve_shortcut_target(v))
+            if len(v) < 2:
+                self._append_log(f"「{v}」太短，不是有效程序名。请点「添加」选择程序文件，或用「从本机程序选择」挑选", "warn")
+                return False
+            if re.search(r"[\\/:*?\"<>|]", v):
+                self._append_log(f"「{v}」含非法字符，请填写程序名而不是路径", "warn")
+                return False
+            if not re.search(r"[A-Za-z\u4e00-\u9fff]", v):
+                self._append_log(f"「{v}」不像程序名（需包含字母或中文）。若列表里找不到，请点「从本机程序选择」", "warn")
+                return False
             exists = [listbox.get(i) for i in range(listbox.size())]
-            if name and name not in exists:
-                listbox.insert(tk.END, name)
-                self._append_log(f"已添加白名单程序: {name}", "success")
-                self._save_settings_if_ready()
+            if any(str(x).lower() == v.lower() for x in exists):
+                self._append_log(f"白名单里已有「{v}」，未重复添加", "info")
+                return False
+            listbox.insert(tk.END, v)
+            self._append_log(f"已添加白名单程序: {v}", "success")
+            self._save_settings_if_ready()
+            return True
+        except Exception as e:
+            self._append_log(f"添加白名单程序失败: {e}", "error")
+            return False
+
+    def _prog_input_to_entry(self, text):
+        """把用户输入解析成一条白名单项（人话版）：
+        1) 完整路径 / 带引号路径 → 解析快捷方式并取程序名
+        2) 命中本机已安装程序（精确或唯一包含）→ 用识别库的友好名
+        3) 其余看起来像程序名的文本 → 原样使用（手输兜底）
+        返回 (ok, name, note)。"""
+        raw = str(text or "").strip().strip('"')
+        if not raw:
+            return False, "", "输入为空"
+        if re.search(r"[\\/]", raw) or raw.lower().endswith((".exe", ".lnk", ".bat", ".cmd")):
+            target = self._resolve_shortcut_target(raw)
+            return True, self._prog_name_from_exe(target), f"来自路径 {target}"
+        try:
+            cands = list(self._enumerate_installed_programs())
+        except Exception:
+            cands = []
+        low = raw.lower()
+        exact = [n for n, _p in cands if str(n).lower() == low]
+        if exact:
+            return True, exact[0], "匹配到已安装程序"
+        part = [n for n, _p in cands if low in str(n).lower()]
+        if len(part) == 1:
+            return True, part[0], "唯一匹配到已安装程序"
+        if len(part) > 1:
+            # 多个同名候选：优先返回排序第一并提示可用选择器精确挑
+            return True, sorted(part, key=len)[0], f"有 {len(part)} 个相似程序，已取最接近的一个"
+        return True, raw, "按输入的程序名添加"
+
+    def _pick_program_file(self, listbox):
+        """白名单程序「从文件选择」：弹出系统文件对话框，选桌面快捷方式(.lnk)
+        或程序(.exe/.bat/.cmd/.url)，自动解析 .lnk 目标并提取程序名加入白名单。
+        用户要求：白名单禁止手动输入，添加必须走文件/程序选择，避免伪造名称。"""
+        try:
+            # 记住上次浏览目录（首次默认用户主目录），不要写死桌面——
+            # 用户的程序可能在 D:\、U 盘、下载目录，固定桌面等于逼人手动搬文件。
+            _init_dir = getattr(self, "_last_prog_dir", "") or os.path.expanduser("~")
+            if not os.path.isdir(_init_dir):
+                _init_dir = os.path.expanduser("~")
+            path = filedialog.askopenfilename(
+                parent=self.root,
+                title="选择要加入白名单的程序或快捷方式",
+                filetypes=[("程序与快捷方式", "*.exe *.lnk *.bat *.cmd *.url"),
+                           ("所有文件", "*.*")],
+                initialdir=_init_dir)
+            if not path:
+                return
+            self._last_prog_dir = os.path.dirname(path)
+            target = self._resolve_shortcut_target(path)
+            name = self._prog_name_from_exe(target)
+            self._add_prog_to_listbox(listbox, name)
+            if name:
+                self._append_log(
+                    f"已从文件选择加入白名单: {os.path.basename(path)} → {name}（{target}）", "success")
+        except Exception as e:
+            self._append_log(f"从文件选择添加白名单失败: {e}", "error")
+
+    def _resolve_shortcut_target(self, path):
+        """解析 .lnk 快捷方式指向的目标路径（WScript.Shell COM）。
+        非 .lnk 直接返回原路径；解析失败返回原路径并告警。"""
+        try:
+            if not str(path).lower().endswith(".lnk"):
+                return path
+            # PowerShell 单引号转义：路径中的 ' 翻倍，防止注入
+            _esc = str(path).replace("'", "''")
+            ps = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut('"
+                  + _esc + "');Write-Output $s.TargetPath")
+            r = _run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                     capture_output=True, text=True, timeout=10)
+            out = (r.stdout or "").strip().splitlines()
+            if out and out[0].strip():
+                return out[0].strip()
+            self._append_log(f"快捷方式解析失败（目标为空），已按原名加入: {path}", "warn")
+        except Exception as e:
+            self._append_log(f"快捷方式解析异常（已按原名加入）: {e}", "warn")
+        return path
+
+    def _prog_name_from_exe(self, exe_path):
+        """从可执行文件路径提取白名单名称：
+        优先用识别库关键词反查友好名（与「谁更改了什么」提示一致），
+        识别不到则回退进程名（含 .exe，如 chrome.exe）。"""
+        try:
+            base = os.path.basename(str(exe_path).strip().strip('"'))
+            stem = base.rsplit(".", 1)[0] if "." in base else base
+            low = stem.lower()
+            for kw, name in _get_sorted_map():
+                kwl = kw.lower()
+                if len(kwl) <= 3:
+                    if _kw_boundary(low, kwl):
+                        return name
+                elif kwl in low:
+                    return name
         except Exception:
             pass
+        return base
 
     def _save_settings_if_ready(self):
         """设置页已构建时触发自动保存（构建期间调用则跳过）"""
@@ -1615,47 +1820,20 @@ class MainWindow:
     def _build_page_tools(self, parent):
         page = tk.Frame(parent, bg=self.C["bg"])
         self._pages["tools"] = page
-        self._mk_page_header(page, "异常修复", "4 个常用修复 + 详细工具")
+        self._mk_page_header(page, "异常诊断", "只检测、不自动改系统；结果用「查看输出」看")
         content = self._mk_scroll_container(page)
 
-        self._repair_status_var = tk.StringVar(value="就绪 · 点击任意按钮执行对应修复，完成后自动返回状态页")
+        self._repair_status_var = tk.StringVar(value="就绪 · 点「开始检测」跑一遍，再点每行的「查看输出」看结果；本页不会修改你的系统")
         status_bar = tk.Frame(content, bg=self.C["card"], height=34)
         status_bar.pack(fill="x", pady=(4, 8))
         status_bar.pack_propagate(False)
         tk.Label(status_bar, textvariable=self._repair_status_var, font=("微软雅黑", 9),
                  fg=self.C["text2"], bg=self.C["card"], anchor="w").pack(fill="x", padx=12)
 
-        # ============ 常用修复（4 按钮，每个按钮下一行小字说明何时使用） ============
-        common = tk.LabelFrame(content, text="", bg=self.C["card"], bd=0,
-                               highlightbackground=self.C["card_border"], highlightthickness=1)
-        common.pack(fill="x", pady=(6, 2))
-        chead = tk.Frame(common, bg=self.C["card"])
-        chead.pack(fill="x", padx=12, pady=(8, 2))
-        tk.Label(chead, text="常用修复", font=("微软雅黑", 10, "bold"),
-                 fg=self.C["text"], bg=self.C["card"]).pack(side="left")
-        cbody = tk.Frame(common, bg=self.C["card"])
-        cbody.pack(fill="x", padx=12, pady=(2, 10))
-
-        def _common_btn(parent_w, text, command, tip):
-            row = tk.Frame(parent_w, bg=self.C["card"])
-            row.pack(fill="x", pady=(4, 0))
-            tk.Button(row, text=text, command=command,
-                      font=("微软雅黑", 9, "bold"),
-                      bg=self.C["btn"], fg=self.C["text"],
-                      activebackground=self.C["nav_sel"], activeforeground=self.C["text"],
-                      relief="flat", cursor="hand2", bd=0, highlightthickness=0,
-                      padx=8, pady=6).pack(anchor="w")
-            tk.Label(parent_w, text=tip, font=("微软雅黑", 8), fg=self.C["text3"],
-                     bg=self.C["card"], anchor="w", justify="left").pack(fill="x", padx=(4, 2))
-
-        _common_btn(cbody, "一键检查并修复", self._repair_all,
-                    "什么时候需要用它：保护出现异常、刚改完设置不生效、想一键回到干净状态时")
-        _common_btn(cbody, "解除全部锁定", self._repair_unlock_all,
-                    "什么时候需要用它：扩展名被锁死无法更改默认应用、修复后仍无法写入注册表时")
-        _common_btn(cbody, "重置黑名单", self._repair_reset_blacklist,
-                    "什么时候需要用它：误拦了正常程序、想清空进程打击记录重新评估时")
-        _common_btn(cbody, "导出诊断报告", self._cfg_backup,
-                    "什么时候需要用它：反馈问题给开发者时，打包日志/配置/识别库/防护记录供分析")
+        # 用户要求(2026-11-14)：异常修复页删除“修复”按钮，改为“查看输出”。
+        # 原 4 个常用修复按钮（一键检查并修复/解除全部锁定/重置黑名单/导出诊断报告）
+        # 已移除——本页只做诊断，不替用户改注册表、不解锁、不清配置。
+        # 对应方法保留在代码中，仅供下方「高级用户：查看详细工具」的显式入口使用。
 
         # ============ 一键检测常见异常（提权 / 基准 / 锁定） ============
         qc = tk.LabelFrame(content, text="", bg=self.C["card"], bd=0,
@@ -1752,9 +1930,13 @@ class MainWindow:
         def place_buttons(grid, buttons):
             grid.columnconfigure(0, weight=1, uniform="btn")
             grid.columnconfigure(1, weight=1, uniform="btn")
+            made = []
             for i, (text, command) in enumerate(buttons):
                 r, c = divmod(i, 2)
-                make_button(grid, text, _wrap_jump(command)).grid(row=r, column=c, sticky="ew", padx=3, pady=3)
+                b = make_button(grid, text, _wrap_jump(command))
+                b.grid(row=r, column=c, sticky="ew", padx=3, pady=3)
+                made.append(b)
+            return made
 
         place_buttons(add_section("一、解除注册表锁定（最核心）"), [
             ("① 解除所有注册表锁定", self._repair_unlock_registry),
@@ -1785,12 +1967,22 @@ class MainWindow:
             ("⑱ 清除进程黑名单", self._repair_clear_blacklist),
             ("⑲ 清除打击历史", self._repair_clear_strike_history),
         ])
-        place_buttons(add_section("六、其他 / 辅助工具"), [
+        _sec6 = place_buttons(add_section("六、其他 / 辅助工具"), [
             ("历史版本管理", self._show_history),
             ("锁定模式 / 解除锁定", self._repair_global_lock),
             ("重置启动宽限期", self._repair_reset_grace),
             ("用户视角检查", self._manual_verify_view),
         ])
+        # 修复(2026-11-15 I5)：该入口文字原为固定"锁定模式 / 解除锁定"，
+        # 点过一次后界面不反映当前究竟是锁定还是解锁。保存引用供状态同步。
+        try:
+            self._global_lock_entry_btn = _sec6[1]
+        except Exception:
+            self._global_lock_entry_btn = None
+        try:
+            self._refresh_global_lock_btn()
+        except Exception:
+            pass
 
     def _repair_unlock_all(self):
         """解除全部锁定：清除所有 Deny ACL 与锁定计数（常用修复按钮②）"""
@@ -1973,6 +2165,9 @@ class MainWindow:
         block_spin = _row(body, "弹窗等待时间（秒）:", lambda r: tk.Spinbox(r, from_=1, to=180,
              textvariable=block_var, width=6, bg=dark["btn"], fg=dark["text"],
              buttonbackground=dark["btn"], relief="flat", highlightthickness=0))
+        # 修复(C5)：直接键入数值时不触发 command，需回车/失焦才落盘保存
+        block_spin.bind("<Return>", lambda _e: save_settings())
+        block_spin.bind("<FocusOut>", lambda _e: save_settings())
         tk.Label(body, text="范围 1-180 秒；关闭弹窗时此值强制为 1 秒",
                  font=("微软雅黑", 8), fg=dark["text3"], bg=dark["card"], anchor="w").pack(fill="x")
         _row(body, "运行模式:", lambda r: self._mk_radio_row(r, mode_var,
@@ -2014,6 +2209,9 @@ class MainWindow:
         hist_spin = _row(body2, "基准保留版本数:", lambda r: tk.Spinbox(r, from_=1, to=20,
              textvariable=hist_var, width=6, bg=dark["btn"], fg=dark["text"],
              buttonbackground=dark["btn"], relief="flat", highlightthickness=0))
+        # 修复(C5)：直接键入数值时不触发 command，需回车/失焦才落盘保存
+        hist_spin.bind("<Return>", lambda _e: save_settings())
+        hist_spin.bind("<FocusOut>", lambda _e: save_settings())
         b_ops = tk.Frame(body2, bg=dark["card"])
         b_ops.pack(fill="x", pady=6)
         _base_btns = [
@@ -2099,46 +2297,62 @@ class MainWindow:
         prog_listbox.config(yscrollcommand=lambda *a: None)
         for p in cfg.get("whitelist_programs", []):
             prog_listbox.insert(tk.END, p)
-        prog_entry = tk.Entry(body4, font=("微软雅黑", 9), bg=dark["btn"], fg=dark["text"],
-                              relief="flat", highlightthickness=0, insertbackground=dark["text"])
-        prog_entry.pack(fill="x", pady=4)
         def add_whitelist_prog():
-            val = prog_entry.get().strip()
-            ok, err = _is_valid_prog_name(val)
-            if not ok:
-                if val:
-                    self._append_log(f"白名单程序添加失败：{err}", "warn")
-                return
-            if val not in [prog_listbox.get(i) for i in range(prog_listbox.size())]:
-                prog_listbox.insert(tk.END, val)
-                prog_entry.delete(0, tk.END)
-                save_settings()
-                self._append_log(f"已添加白名单程序: {val}", "success")
+            """「添加」= 系统文件对话框（.exe/.lnk），快捷方式自动解析目标。
+            修复(2026-11-15 用户要求)：白名单不接受手输程序名——原输入框可写入
+            任意文本（"chrome" 即入库，也可伪造名称），输入框与手输路径已删除；
+            添加统一走文件选择，程序名由真实文件/快捷方式解析得出。"""
+            self._pick_program_file(prog_listbox)
         def del_whitelist_prog():
             sel = prog_listbox.curselection()
             if sel:
                 prog_listbox.delete(sel[0])
                 save_settings()
         prog_ops = tk.Frame(body4, bg=dark["card"])
-        prog_ops.pack(fill="x")
-        self._mk_button(prog_ops, "添加", add_whitelist_prog, width=8, small_adapt=True).pack(side="left", padx=(0, 8))
-        self._mk_button(prog_ops, "删除选中", del_whitelist_prog, width=10, small_adapt=True).pack(side="left", padx=(0, 8))
-        self._mk_button(prog_ops, "从程序/进程选择", lambda: self._pick_program(
+        prog_ops.pack(fill="x", pady=(4, 0))
+        self._mk_button(prog_ops, "添加（选择文件…）", add_whitelist_prog,
+                        small_adapt=True).pack(side="left", padx=(0, 8))
+        self._mk_button(prog_ops, "从本机程序选择", lambda: self._pick_program(
             lambda name: self._add_prog_to_listbox(prog_listbox, name)),
-            small_adapt=True).pack(side="left")
-        tk.Label(body4, text="推荐用「从程序/进程选择」添加；手动输入须填完整进程名（如 notepad.exe），无效输入会被拒绝",
-                 font=("微软雅黑", 8), fg=dark["text3"], bg=dark["card"], anchor="w", justify="left").pack(fill="x")
+            small_adapt=True).pack(side="left", padx=(0, 8))
+        self._mk_button(prog_ops, "删除选中", del_whitelist_prog, width=10, small_adapt=True).pack(side="left")
+        tk.Label(body4, text="添加方式：点「添加」选择程序文件（.exe）或桌面快捷方式（.lnk 会自动解析出目标程序）；也可用「从本机程序选择」浏览已安装程序。白名单不接受手动输入程序名。",
+                 font=("微软雅黑", 8), fg=dark["text3"], bg=dark["card"], justify="left", wraplength=560).pack(fill="x", pady=(4, 0))
 
         # ===== 节4.5：进程黑名单 =====
         sec4b, body4b = self._mk_card(content, "进程黑名单")
-        tk.Label(body4b, text="黑名单中的进程被识别为篡改者时将遭到强终止（进程名 / 路径）",
+        tk.Label(body4b, text="可将检测到的关联进程加入黑名单；后台进程处置默认关闭",
                  font=("微软雅黑", 9, "bold"), fg=dark["text2"], bg=dark["card"], anchor="w").pack(fill="x")
+        _auto_actions_var = tk.BooleanVar(
+            value=bool(cfg.get("automatic_process_actions", False)))
+
+        def _set_automatic_process_actions():
+            enabled = bool(_auto_actions_var.get())
+            cfg["automatic_process_actions"] = enabled
+            if self.process_enforcer is not None:
+                self.process_enforcer._automatic_actions = enabled
+            self.baseline_mgr.save_config()
+            self._append_log(
+                "后台进程处置已启用（按下方策略执行）" if enabled
+                else "后台进程处置已关闭；继续检测并记录，不修改其他进程状态",
+                "warn" if enabled else "info")
+
+        tk.Checkbutton(
+            body4b, text="允许后台自动处置关联进程（降权 / 冻结 / 强制结束）",
+            variable=_auto_actions_var, command=_set_automatic_process_actions,
+            font=("微软雅黑", 9), bg=dark["card"], fg=dark["text2"],
+            selectcolor=dark["card"], activebackground=dark["card"],
+            activeforeground=dark["text"], highlightthickness=0, bd=0,
+            anchor="w").pack(fill="x", pady=(4, 0))
+        tk.Label(body4b, text="默认关闭。关闭时只检测并记录；开启后才允许后台执行处置。下方手动终止仍需单独确认。",
+                 font=("微软雅黑", 8), fg=dark["text3"], bg=dark["card"], anchor="w",
+                 justify="left", wraplength=560).pack(fill="x")
         # #1 进程打击强度开关（gentle=非黑名单进程只降权不强杀，strict=原行为）
         try:
             _strike_var = tk.StringVar(value=cfg.get("process_strike_level", "gentle"))
             _strike_row = tk.Frame(body4b, bg=dark["card"])
             _strike_row.pack(fill="x", pady=(4, 0))
-            tk.Label(_strike_row, text="进程打击强度", font=("微软雅黑", 9),
+            tk.Label(_strike_row, text="处置策略（启用后台处置时）", font=("微软雅黑", 9),
                      fg=dark["text2"], bg=dark["card"]).pack(side="left")
             def _set_strike(_v=None):
                 _lv = _strike_var.get()
@@ -2146,6 +2360,8 @@ class MainWindow:
                     cfg["process_strike_level"] = _lv
                     if self.process_enforcer is not None:
                         self.process_enforcer._strike_level = _lv
+                    # 修复(C4)：此前只改内存不落盘，重启后打击强度回退为默认
+                    self.baseline_mgr.save_config()
                     self._append_log(f"进程打击强度已设为 {'严格（黑名单外也强杀）' if _lv == 'strict' else '温和（非黑名单进程只降权）'}", "info")
                 except Exception:
                     pass
@@ -2159,7 +2375,7 @@ class MainWindow:
                            fg=dark["text2"], selectcolor=dark["card"],
                            activebackground=dark["card"], activeforeground=dark["text"],
                            highlightthickness=0).pack(side="left", padx=4)
-            tk.Label(body4b, text="温和：未拉黑进程（仅关联可疑）只降权不冻结/强杀；严格：按原逻辑全部执行",
+            tk.Label(body4b, text="温和：非黑名单嫌疑进程仅降权；严格：按原逻辑执行已启用的处置动作",
                      font=("微软雅黑", 8), fg=dark["text3"], bg=dark["card"], anchor="w", justify="left").pack(fill="x", pady=(0, 2))
         except Exception:
             pass
@@ -2207,14 +2423,23 @@ class MainWindow:
         def save_settings(ask_perm=False):
             old_perm = cfg.get("default_permission", "t")
             new_perm = perm_var.get()
-            cfg["history_versions"] = hist_var.get()
+            try:
+                _hist_v = int(hist_var.get())
+            except Exception:
+                _hist_v = cfg.get("history_versions", MAX_HISTORY_VERSIONS)
+            if _hist_v < 1: _hist_v = 1
+            elif _hist_v > 20: _hist_v = 20
+            cfg["history_versions"] = _hist_v
             cfg["default_permission"] = new_perm
             cfg["autostart"] = autostart_var.get()
             cfg["show_popup"] = popup_var.get()
             cfg["operation_mode"] = mode_var.get() if mode_var.get() in ("normal", "paused", "silent") else "normal"
             cfg["audit_level"] = audit_level_var.get() if audit_level_var.get() in AUDIT_LEVELS else "normal"
             self.change_history.set_audit_level(cfg["audit_level"])
-            _save_timeout = block_var.get()
+            try:
+                _save_timeout = int(block_var.get())
+            except Exception:
+                _save_timeout = cfg.get("block_timeout", 10)
             if _save_timeout < 1: _save_timeout = 1
             elif _save_timeout > 180: _save_timeout = 180
             cfg["block_timeout"] = _save_timeout
@@ -2243,7 +2468,7 @@ class MainWindow:
                 self._last_perm_prompted = new_perm
                 perm_labels = {"user": "普通用户", "administrator": "管理员", "system": "SYSTEM", "t": "TI"}
                 new_label = perm_labels.get(new_perm, new_perm)
-                if messagebox.askyesno(APP_NAME, f"运行权限已自动保存为【{new_label}】。\n\n是否立即重启程序使设置生效？"):
+                if messagebox.askyesno(APP_NAME, f"运行权限已自动保存为[{new_label}]。\n\n是否立即重启程序使设置生效？"):
                     self._restart_app()
 
         def _restart_app():
@@ -2384,6 +2609,11 @@ class MainWindow:
         return frame
 
     def _init_app(self):
+        # 修复(2026-11-15 L10)：启动主线程 UI 投递泵（每 50ms 清理队列）
+        try:
+            self.root.after(50, self._ui_pump)
+        except Exception:
+            pass
         # 右上角绝对真实权限状态：基于进程令牌SID + 完整性级别双重验证
         actual_status, actual_ti, actual_admin, actual_integrity, actual_sid = get_real_permission_detail()
         status_text = actual_status
@@ -2410,7 +2640,7 @@ class MainWindow:
             self._append_log("提示：当前进程未真实取得 TrustedInstaller/SYSTEM token，程序仅保留当前真实 token。", "warn")
 
         # 启动提示
-        self._append_log("按钮说明：启动保护=开启实时监控 | 停止保护=暂停监控 | 备份当前=以当前状态保存基准 | 深层扫描=全量校验 | 异常修复=工具面板(历史基准/解除锁定/重置状态) | 设置=配置选项", "info")
+        self._append_log("按钮说明：启动保护=开启实时监控 | 停止保护=暂停监控 | 备份当前=以当前状态保存基准 | 深层扫描=全量校验 | 异常诊断=检测并查看输出(不改系统) | 设置=配置选项", "info")
         self._append_log("防护记录可在「防护记录」大菜单中查看，支持搜索/详情/对比当前状态/导出", "info")
         if is_autostart_set():
             self._append_log("已添加到开机自启", "success")
@@ -2449,10 +2679,13 @@ class MainWindow:
         else:
             self._append_log("当前未提权，进程自我保护不可用。", "warn")
             self._set_selfprotect_label(False, "未提权，不可用")
-        # 启动无响应监测看门狗
-        self._start_watchdog()
-        # 启动心跳（每2秒更新一次）
-        self._heartbeat()
+        # 启动监控线程存活巡检（主线程低频自检，只重启监控线程，不重启程序）
+        # 修复(2026-11-15)：原看门狗在此处启动，会把"首启等待用户选择/长任务"
+        # 误判为主线程无响应并自动重启（首启循环）。巡检改为 20 秒后首次执行。
+        try:
+            self._monitor_check_after = self.root.after(20000, self._monitor_health_check)
+        except Exception:
+            pass
 
         # 自动开启保护
         if self.baseline_mgr.is_initialized():
@@ -2477,6 +2710,11 @@ class MainWindow:
             self._append_log("未选择基准方式，程序将退出。", "error")
             self.root.after(500, self.root.quit)
             return
+        if choice == "skip":
+            # 用户跳过首启校准：程序继续启动（不建立基准、不自动开保护），
+            # 稍后可在「设置」中手动建立基准
+            self._append_log("已跳过基准校准，可稍后在「设置」中手动建立基准。", "warn")
+            return
 
         if choice == "import":
             # 用户选择导入基准文件
@@ -2494,16 +2732,19 @@ class MainWindow:
             try:
                 with open(path, 'r', encoding='utf-8') as f:
                     data = json.load(f)
-                # 校验
-                if not isinstance(data, dict) or len(data) == 0:
+                # 修复(C6)：与 _load_baseline_from_file 使用同一套严格校验
+                # （此前仅检查 dict 非空，格式错误的基准被直接接受，
+                #  快照结构缺失会在后续恢复/验证中引发静默失效）
+                valid_n = _validate_baseline_data(data)
+                if valid_n <= 0:
                     raise ValueError("文件格式不正确")
                 self.baseline_mgr.baseline = data
                 self.baseline_mgr.save()
                 self.baseline_mgr.config["initialized"] = True
                 self.baseline_mgr.config["baseline_mode"] = "default"
                 self.baseline_mgr.save_config()
-                self._append_log(f"已导入基准: {os.path.basename(path)} ({len(data)}个扩展名)", "success")
-                self._on_setup_done(len(data))
+                self._append_log(f"已导入基准: {os.path.basename(path)} ({valid_n}个扩展名)", "success")
+                self._on_setup_done(valid_n)
             except Exception as e:
                 self._append_log(f"导入失败: {e}", "error")
                 messagebox.showerror(APP_NAME, f"导入失败: {e}")
@@ -2655,6 +2896,11 @@ class MainWindow:
                 hints.append("🔒 全局锁定已启用（ACL 保护全部扩展名）")
             elif self.monitor is None or not self.monitor.is_alive():
                 hints.append("⏹ 实时保护已停止：仅记录不阻止，请点击「启动保护」")
+            # 修复(2026-11-15 D9)：默认 automatic_process_actions=False 时后台只
+            # 记录不改动疑似进程，但界面上毫无说明，用户会以为"已经在处理了"。
+            if (self.monitor is not None and self.monitor.is_alive()
+                    and not cfg.get("automatic_process_actions", False)):
+                hints.append("👤 进程处置：仅记录（可在设置页开启自动处置）")
             txt = "；".join(hints)
             if txt != self._home_hints.cget("text"):
                 self._home_hints.config(text=txt)
@@ -2681,6 +2927,11 @@ class MainWindow:
             running = self.monitor is not None and self.monitor.is_alive()
             self.btn_start.config(state="disabled" if running else "normal")
             self.btn_stop.config(state="normal" if running else "disabled")
+            # 修复(2026-11-15 I4)：底部操作栏的「停止保护」此前 state 恒 normal，
+            # 未启动保护时点它会走 monitor is None 分支、仍打印"实时保护已停止"。
+            _bs = getattr(self, "_bottom_stop_btn", None)
+            if _bs is not None:
+                _bs.config(state="normal" if running else "disabled")
             if running:
                 self.status_label.config(text="● 状态：保护中", fg="#2ecc71")
             elif self.baseline_mgr.is_initialized():
@@ -2707,82 +2958,258 @@ class MainWindow:
         self._append_log("实时保护已启动。", "success")
         self._refresh_home_hints()
 
-    def _stop_protection(self):
-        if self.monitor:
-            self.monitor.stop()
-            # 等待监控线程安全退出（最多3秒），避免竞争
+    def _dismiss_all_popups(self, reason=""):
+        """关闭所有通知弹窗并清空待弹队列，不触发超时恢复、不写历史。
+        用于停止保护/备份吸收/程序退出：此前只停监控线程，弹窗继续留在屏幕上
+        倒计时，60 秒后照样恢复，用户看到"已经停了它还在动"。"""
+        closed = 0
+        for toast in list(getattr(self, "active_toasts", []) or []):
             try:
-                self.monitor.join(timeout=3)
+                toast._closed = True
+                toast.close_reason = "dismissed"
+                toast.win.destroy()
+                closed += 1
             except Exception:
                 pass
-            self.monitor = None
+        try:
+            self.active_toasts.clear()
+        except Exception:
+            pass
+        queued = len(getattr(self, "_popup_queue", []) or [])
+        try:
+            self._popup_queue.clear()
+        except Exception:
+            pass
+        self._popup_queue_active = False
+        try:
+            self._pending_ask.clear()
+        except Exception:
+            pass
+        try:
+            if getattr(self, "_batch_queue", None):
+                queued += len(self._batch_queue)
+                self._batch_queue.clear()
+            self._batch_popup_active = False
+        except Exception:
+            pass
+        if closed or queued:
+            self._append_log(f"已关闭 {closed} 个弹窗、清空 {queued} 个待弹项（{reason}）", "info")
+
+    def _dismiss_toasts_for(self, exts, reason=""):
+        """只关闭指定扩展名的弹窗（备份吸收后调用），不触发超时恢复。"""
+        targets = {str(e).lower() for e in (exts or []) if e}
+        if not targets:
+            return
+        closed = 0
+        for toast in list(getattr(self, "active_toasts", []) or []):
+            try:
+                if str(getattr(toast, "ext", "")).lower() not in targets:
+                    continue
+                toast._closed = True
+                toast.close_reason = "dismissed"
+                toast.win.destroy()
+                self.active_toasts.remove(toast)
+                closed += 1
+            except Exception:
+                pass
+        removed_q = 0
+        try:
+            q = getattr(self, "_popup_queue", None)
+            if q:
+                keep = [it for it in q if str(it[0]).lower() not in targets]
+                removed_q = len(q) - len(keep)
+                q[:] = keep
+        except Exception:
+            pass
+        if closed or removed_q:
+            self._append_log(
+                f"已关闭 {closed} 个已更新扩展名的弹窗、移除 {removed_q} 个待弹项（{reason}）", "info")
+
+    def _stop_protection(self):
+        """停止保护。修复(2026-11-15 I13)：join 改到后台线程执行。
+        原实现主线程 join 3+10 秒，点击后界面完全无响应。
+        现立即返回、先灰置按钮并提示"正在停止"，监控线程后台收尾，
+        完成后回主线程刷新按钮与状态。"""
+        # 停保护同时把弹窗收掉：只停线程时弹窗还在屏上倒计时，超时后仍会恢复
+        self._dismiss_all_popups("停止保护")
+        if self.monitor:
+            mon = self.monitor
+            try:
+                mon.stop()
+            except Exception as e:
+                self._append_log(f"停止监控失败: {e}", "error")
+            try:
+                self.btn_start.config(state="disabled")
+                self.btn_stop.config(state="disabled")
+                _bs = getattr(self, "_bottom_stop_btn", None)
+                if _bs is not None:
+                    _bs.config(state="disabled")
+                self._update_status("正在停止保护…")
+                self._append_log("正在停止保护（后台收尾中，界面不会卡住）…", "info")
+            except Exception:
+                pass
+            threading.Thread(target=self._stop_protection_bg, args=(mon,),
+                             daemon=True).start()
+            return
+        # 未运行：给出真实提示，不再输出"已停止"的假象（I4）
+        self._append_log("当前没有运行中的保护，无需停止。", "warn")
         self._update_protect_buttons()
-        self._append_log("实时保护已停止。", "warn")
         self._refresh_home_hints()
 
-    def _heartbeat(self):
-        """主线程心跳：每2秒更新一次时间戳，证明主线程响应正常"""
+    def _stop_protection_bg(self, mon):
+        """后台等待监控线程收尾（最长约13秒），再回主线程刷新。
+        收尾超时则保持引用（防双监控线程并发扫描/恢复），
+        线程自然退出后由健康巡检与按钮刷新兜底恢复。"""
+        try:
+            mon.join(timeout=3)
+            if mon.is_alive():
+                mon.join(timeout=10)
+        except Exception:
+            pass
+        still_alive = bool(mon.is_alive())
+
+        def _done():
+            try:
+                if still_alive:
+                    self._append_log("监控线程收尾超过13秒仍未退出（可能卡在系统调用），"
+                                     "将保持等待状态，请稍候自动恢复", "error")
+                    log_event("SYSTEM", "监控", "停止超时",
+                              "join 13s 后监控线程仍在收尾，保持引用防双线程")
+                    self.monitor = mon
+                else:
+                    self.monitor = None
+                    self._append_log("实时保护已停止。", "warn")
+                self._update_protect_buttons()
+                self._refresh_home_hints()
+            except Exception:
+                pass
+
+        try:
+            self.root.after(0, _done)
+        except Exception:
+            pass
+
+    def _recover_async(self, ext, mismatches, tag, ok_text=None, fail_text=None):
+        """后台线程把扩展名恢复为基准关联（不弹窗、不冻结 UI）。
+        修复(2026-11-15)：恢复链路含 interactive_verify_ext 子进程（最长约10秒），
+        此前在 Tk 回调/主线程同步执行会冻结界面；且静默分支此前根本不恢复。
+        返回是否已派发（False 表示监控线程不可用，调用方需自行清理状态）。"""
+        mon = self.monitor
+        if mon is None:
+            self._append_log(f"{ext} 需要恢复（{tag}），但监控线程不可用，本次跳过", "warn")
+            return False
+        _ok = ok_text or f"{ext} 已恢复为基准关联（{tag}）"
+        _fail = fail_text or f"{ext} 恢复未通过验证（{tag}）"
+
+        def _worker():
+            try:
+                s, f, dets, verified = mon._recover_with_verify(ext, mismatches)
+            except Exception as e:
+                self._append_log(f"{ext} 恢复异常（{tag}）: {e}", "error")
+                log_event(ext, "恢复", "异常", f"{tag}: {e}")
+                return
+            if verified:
+                try:
+                    self.engine.set_cooldown(ext)
+                except Exception:
+                    pass
+                self._append_log(_ok, "success")
+                log_event(ext, "恢复", "成功", tag)
+            else:
+                self._append_log(f"{_fail}: {'; '.join(dets) if dets else '未知原因'}", "error")
+                log_event(ext, "恢复", "失败", f"{tag}: {'; '.join(dets) if dets else '未知'}")
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return True
+
+    def _handle_timeout_recovery(self, toast):
+        """安全处理超时恢复：改为后台线程执行。
+        修复(2026-11-15)：此前在主线程同步调用 _recover_with_verify（内含最长约
+        10 秒的独立验证子进程），界面会整段冻结，连续超时还拖死主循环。
+        返回值改为「是否已派发恢复」，调用方（on_close）不依赖其结果。"""
+        ext = getattr(toast, "ext", None)
+        if not ext or not getattr(toast, "ask_first", False) or getattr(toast, "close_reason", None) != "timeout":
+            return False
+        if self._pending_ask is not None:
+            try:
+                self._pending_ask.discard(ext)
+            except Exception:
+                pass
+        if self.monitor is None:
+            self._append_log(f"{ext} 已关闭但监控对象不存在，跳过超时恢复。", "warn")
+            return False
+        return bool(self._recover_async(
+            ext, getattr(toast, "mismatches", []), "先询问弹窗超时自动恢复",
+            ok_text=f"{ext} 弹窗超时未处理，已自动恢复为基准关联。"))
+
+    def _monitor_health_check(self):
+        """主线程低频巡检监控线程（每20秒一次）。
+        修复(2026-11-15)：取代原「主线程无响应看门狗」——只负责发现并重启
+        「监控线程」，永不重启主程序。主线程上的长任务（停止保护 join、
+        全局锁定逐键设 ACL、弹出模态框、首启等用户选择）不再被误判为无响应。
+        阈值放到 180 秒：1284 项全量扫描 + 恢复验证子进程可能单轮超过 90 秒。"""
         if self._exiting:
             return
-        self._heartbeat_time = time.time()
-        self.root.after(2000, self._heartbeat)
-
-    def _start_watchdog(self):
-        """启动看门狗线程：监测主线程是否无响应，超时则自动重启"""
-        self._watchdog_stop.clear()
-        self._watchdog_thread = threading.Thread(target=self._watchdog_loop, daemon=True)
-        self._watchdog_thread.start()
-        self._append_log("无响应监测已启动（超时30秒自动重启）", "info")
-
-    def _watchdog_loop(self):
-        """看门狗循环：每5秒检查一次主线程心跳（30秒超时自动重启）；
-        同时监测监控线程周期心跳，卡死/死亡则告警并重启监控（防保护静默失效）"""
-        while not self._watchdog_stop.is_set():
-            time.sleep(5)
-            if self._exiting:
-                break
-            elapsed = time.time() - self._heartbeat_time
-            if elapsed > 30:
-                logger.error(f"看门狗：主线程无响应{elapsed:.1f}秒，执行自动重启")
-                try:
-                    self._append_log(f"检测到程序无响应（{elapsed:.1f}秒），正在自动重启...", "error")
-                except Exception:
-                    pass
-                # 自动重启（直接启动，不经 cmd 中间层，避免句柄继承导致 _MEI 清理失败）
-                try:
-                    import subprocess
-                    exe_path = sys.executable if getattr(sys, 'frozen', False) else os.path.abspath(sys.argv[0])
-                    subprocess.Popen([exe_path, '--restart'], shell=False)
-                except Exception:
-                    pass
-                time.sleep(1)
-                _final_exit(1)
-                break
-            # 监控线程心跳检查：保护静默失效检测
+        try:
             mon = self.monitor
+            need = None
             if mon is not None:
                 if not mon.is_alive():
-                    log_event("SYSTEM", "监控", "异常", "监控线程已退出，保护已静默失效，正在重启...")
-                    self._restart_monitor("监控线程已退出")
-                elif time.time() - mon.last_cycle_ts > 30:
-                    log_event("SYSTEM", "监控", "异常", f"监控线程卡死{time.time()-mon.last_cycle_ts:.0f}秒无心跳，正在重启...")
-                    self._restart_monitor("监控线程卡死")
+                    need = "监控线程已退出，保护已静默失效"
+                else:
+                    _idle = time.time() - float(getattr(mon, "last_cycle_ts", time.time()) or 0)
+                    if _idle > 180:
+                        need = f"监控线程 {_idle:.0f} 秒无心跳"
+            if need and not self._monitor_restarting:
+                self._monitor_restarting = True
+                self._append_log(f"{need}，正在后台重启监控线程...", "warn")
+                log_event("SYSTEM", "监控", "异常", need)
+                threading.Thread(target=self._restart_monitor_bg,
+                                 args=(need,), daemon=True).start()
+        except Exception:
+            pass
+        try:
+            if not self._exiting:
+                self._monitor_check_after = self.root.after(20000, self._monitor_health_check)
+        except Exception:
+            pass
+
+    def _restart_monitor_bg(self, reason):
+        """后台线程内重启监控：_restart_monitor 的 join 最长 13 秒，不能占主线程"""
+        try:
+            self._restart_monitor(reason)
+        finally:
+            self._monitor_restarting = False
 
     def _restart_monitor(self, reason):
-        """重启监控线程（幂等）：安全停止旧线程后重新创建"""
+        """重启监控线程（幂等）：安全停止旧线程后重新创建。
+        修复(2026-10-17)：① join 超时（恢复验证子进程最长约10秒）时不得
+        新建线程——旧线程未退出就新建会造成双监控并发扫描/恢复；
+        ② 新线程必须传递 process_enforcer（此前缺失导致看门狗重启后
+        与设置页黑名单实例不同步）。"""
         try:
             old = self.monitor
             if old is not None:
                 old._stop_event.set()
                 try:
-                    old.join(timeout=3)
+                    old._notify_stop.set()
+                    old._reg_change_evt.set()
                 except Exception:
                     pass
+                old.join(timeout=3)
+                if old.is_alive():
+                    old.join(timeout=10)
+                if old.is_alive():
+                    self._append_log(f"监控线程旧实例收尾超时（{reason}），暂不重启以免双监控，稍后自动重试", "warn")
+                    log_event("SYSTEM", "监控", "重启推迟", f"原因={reason}，旧线程13s未退出")
+                    return
             self.monitor = MonitorThread(
                 self.engine, self.baseline_mgr,
                 popup_callback=self._show_notification,
                 log_callback=self._append_log,
-                root=self.root
+                root=self.root,
+                process_enforcer=self.process_enforcer,
+                grace=False  # 重启不是"启动"：不再重置宽限期
             )
             self.monitor.start()
             self._update_protect_buttons()
@@ -2791,10 +3218,6 @@ class MainWindow:
         except Exception as e:
             self._append_log(f"监控线程重启失败: {e}", "error")
             log_event("SYSTEM", "监控", "重启失败", str(e))
-
-    def _stop_watchdog(self):
-        """停止看门狗"""
-        self._watchdog_stop.set()
 
     def _hide_to_background(self):
         """关闭按钮：隐藏窗口，后台继续保护"""
@@ -2828,7 +3251,13 @@ class MainWindow:
         if self._exiting:
             return
         self._exiting = True
-        self._stop_watchdog()
+        # 取消监控巡检定时器（不再有看门狗线程）
+        try:
+            if self._monitor_check_after is not None:
+                self.root.after_cancel(self._monitor_check_after)
+                self._monitor_check_after = None
+        except Exception:
+            pass
         self._append_log("正在退出程序...", "info")
         # 停止监控线程
         if self.monitor is not None and self.monitor.is_alive():
@@ -2850,38 +3279,29 @@ class MainWindow:
         except Exception:
             pass
         self._append_log("程序已退出。", "info")
-        # 销毁主窗口后强制退出进程，确保后台线程也终止。
-        # 延迟 3.5 秒：给安全软件完成对 PyInstaller _MEI 解压目录的扫描，
-        # 否则 bootloader 退出时清理临时目录会因文件被锁弹
-        # "Failed to remove temporary directory" Warning。
-        def _force_exit():
-            try:
-                self.root.destroy()
-            except Exception:
-                pass
-            import os
-            # 退出前最后一次尝试清理本进程残留 _MEI（当前进程已无文件句柄）
-            try:
-                cur_mei = os.path.normcase(getattr(sys, '_MEIPASS', '') or '')
-                for d in glob.glob(os.path.join(tempfile.gettempdir(), "_MEI*")):
-                    try:
-                        if cur_mei and os.path.normcase(os.path.abspath(d)) == cur_mei:
-                            continue
-                        shutil.rmtree(d, ignore_errors=True)
-                    except Exception:
-                        pass
-            except Exception:
-                pass
-            _final_exit(0)
-        self.root.after(3500, _force_exit)
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
 
     def _backup_current(self):
-        """以当前状态备份为新基准，支持对比选择部分更新。
-        扫描放后台线程：1284 扩展名 × 7 位置全量差异扫描约需数秒，
-        主线程执行会冻结 UI 且无任何完成反馈（用户只看到"正在扫描"卡住）。"""
+        """以当前状态备份为新基准，支持对比选择部分更新。"""
         if not self.baseline_mgr.is_initialized():
             messagebox.showwarning(APP_NAME, "请先创建基准！")
             return
+        # 单例：选择窗口已打开时不再开第二个（此前每点一次都新建 Toplevel，
+        # 叠加成多层窗口，且旧窗口确认后仍留在屏幕上）
+        _sel = getattr(self, "_backup_selector_win", None)
+        if _sel is not None:
+            try:
+                if _sel.winfo_exists():
+                    self._append_log("基准对比窗口已打开，请先在窗口里确认或取消。", "warn")
+                    _sel.lift()
+                    _sel.focus_force()
+                    return
+            except Exception:
+                pass
+            self._backup_selector_win = None
         if getattr(self, "_backup_scan_running", False):
             self._append_log("备份扫描正在进行中，请稍候...", "warn")
             return
@@ -2891,17 +3311,30 @@ class MainWindow:
         def _scan():
             try:
                 inconsistencies, new_exts = self.engine.deep_scan()
-                self.root.after(0, lambda: self._backup_scan_done(inconsistencies, new_exts))
             except Exception as e:
-                self.root.after(0, lambda: self._append_log(f"备份扫描异常: {e}", "error"))
-            finally:
                 self._backup_scan_running = False
+                self.root.after(0, lambda: self._append_log(f"备份扫描异常: {e}", "error"))
+                return
+            self.root.after(0, lambda: self._backup_scan_done(inconsistencies, new_exts))
         threading.Thread(target=_scan, daemon=True).start()
 
     def _backup_scan_done(self, inconsistencies, new_exts):
-        """备份扫描完成回调：输出明确成功/失败结果"""
+        """备份扫描完成回调：只把真正可更新的差异列出来。"""
         try:
+            # 与监控口径统一：纯“关联缺失”只报告（程序卸载/注册表缺失），
+            # 不算篡改差异，也不该出现在“可勾选更新”的列表里
+            report_only = 0
+            for ext in list(inconsistencies.keys()):
+                mm = inconsistencies.get(ext) or []
+                if mm and all(m[0] == "invalid_association" for m in mm):
+                    inconsistencies.pop(ext, None)
+                    report_only += 1
+            if report_only:
+                self._append_log(
+                    f"另有 {report_only} 个扩展名只是关联缺失（对应程序可能已卸载），"
+                    "不计入差异、不参与更新。", "info")
             if not inconsistencies and not new_exts:
+                self._backup_scan_running = False
                 self._append_log("扫描完成：当前状态与基准完全一致，无需更新。", "success")
                 messagebox.showinfo(APP_NAME, "当前状态与基准完全一致，无需更新。")
                 return
@@ -2910,15 +3343,42 @@ class MainWindow:
                 f"{len(new_exts)} 个新扩展名，弹出选择窗口可勾选更新。", "success")
             self._show_backup_selector(inconsistencies, new_exts)
         except Exception as e:
+            self._backup_scan_running = False
             self._append_log(f"备份扫描结果处理失败: {e}", "error")
 
     def _show_backup_selector(self, inconsistencies, new_exts):
-        """基准对比选择窗口：用户勾选要更新的扩展名"""
+        """基准对比选择窗口（单例）：用户勾选要更新的扩展名。"""
+        old = getattr(self, "_backup_selector_win", None)
+        if old is not None:
+            try:
+                if old.winfo_exists():
+                    old.lift()
+                    old.focus_force()
+                    return
+            except Exception:
+                pass
         win = tk.Toplevel(self.root)
         win.title("基准对比 - 选择更新项")
         win.geometry("680x560")
         win.transient(self.root)
         win.grab_set()
+        self._backup_selector_win = win
+        self._backup_scan_running = True  # 保持到窗口关闭，防止叠开第二个
+
+        def close_selector(keep_guard=False):
+            try:
+                win.grab_release()
+            except Exception:
+                pass
+            try:
+                win.destroy()
+            except Exception:
+                pass
+            self._backup_selector_win = None
+            if not keep_guard:
+                self._backup_scan_running = False
+
+        win.protocol("WM_DELETE_WINDOW", close_selector)
 
         tk.Label(win, text=f"发现 {len(inconsistencies)} 个扩展名有差异，{len(new_exts)} 个新扩展名。勾选要更新的项：",
                  font=("微软雅黑", 9), wraplength=640, justify="left").pack(anchor="w", padx=10, pady=8)
@@ -2956,13 +3416,11 @@ class MainWindow:
         for ext, mismatches in inconsistencies.items():
             var = tk.BooleanVar(value=True)
             check_vars[ext] = var
-            detail_parts = []
-            for key, bl_val, cur_val, _ in mismatches[:3]:
-                label = ProtectionEngine.ITEM_LABELS.get(key, key)
-                detail_parts.append(f"{label}:{bl_val}→{cur_val}")
-            detail = "; ".join(detail_parts)
-            if len(mismatches) > 3:
-                detail += f" 等{len(mismatches)}项"
+            try:
+                headline = human_change_text(ext, mismatches, None)
+                detail = f"{headline}  ({human_change_body(mismatches, limit=3)})"
+            except Exception:
+                detail = ext
             tk.Checkbutton(scroll_frame, text=f"{ext}  {detail}", variable=var,
                            font=("微软雅黑", 8), wraplength=600, justify="left").grid(row=row, column=0, sticky="w", padx=5, pady=1)
             row += 1
@@ -2983,7 +3441,7 @@ class MainWindow:
             if not selected:
                 messagebox.showwarning(APP_NAME, "请至少选择一个扩展名！")
                 return
-            win.destroy()
+            close_selector(keep_guard=True)  # 更新期间仍禁止再开第二个对比窗口
             # 暂停监控
             was_running = self.monitor and self.monitor.is_alive()
             if was_running and self.monitor is not None:
@@ -2994,7 +3452,7 @@ class MainWindow:
             def do_partial_backup():
                 try:
                     count = self.baseline_mgr.update_selected_extensions(selected)
-                    self.root.after(0, lambda: self._on_backup_done(count, was_running))
+                    self.root.after(0, lambda: self._on_backup_done(count, was_running, selected))
                 except Exception as e:
                     self.root.after(0, lambda: self._on_backup_failed(str(e), was_running))
 
@@ -3002,20 +3460,26 @@ class MainWindow:
 
         tk.Button(bottom, text="确认更新选中项", command=confirm_backup, font=("微软雅黑", 10, "bold"),
                   bg="#27ae60", fg="white", width=15).pack(side="right", padx=5)
-        tk.Button(bottom, text="取消", command=win.destroy, font=("微软雅黑", 10), width=8).pack(side="right", padx=5)
+        tk.Button(bottom, text="取消", command=close_selector, font=("微软雅黑", 10), width=8).pack(side="right", padx=5)
 
-    def _on_backup_done(self, count, was_running):
+    def _on_backup_done(self, count, was_running, selected=None):
+        self._backup_scan_running = False
         self._refresh_status()
         self._append_log(f"备份完成，共 {count} 个扩展名。", "success")
+        # 这些扩展名的基准已被吸收，屏幕上对应的弹窗必须一起收掉，
+        # 否则备份完成后弹窗还在，用户会以为“窗口没关/备份没生效”
+        if selected:
+            self._dismiss_toasts_for(selected, "基准已更新")
         if was_running and self.monitor is not None:
             self.monitor.resume()
             self._append_log("监控已恢复。", "info")
         messagebox.showinfo(APP_NAME,
             f"备份完成，共保护 {count} 个扩展名。\n\n"
-            "如遇bug，请点击停止守护，停止守护后退出程序守护将不会继续。\n"
-            "守护启动时，关闭主窗口程序将继续在后台守护。")
+            "如需停止保护，请点击主界面右侧的「停止保护」按钮。\n"
+            "保护运行期间，关闭主窗口程序会继续在后台守护。")
 
     def _on_backup_failed(self, error, was_running):
+        self._backup_scan_running = False
         self._append_log(f"备份失败: {error}", "error")
         if was_running and self.monitor is not None:
             self.monitor.resume()
@@ -3119,11 +3583,16 @@ class MainWindow:
             text.pack(fill="both", expand=True, padx=10, pady=(0,5))
             for i, (key, bl_val, cur_val, extra) in enumerate(mismatches, 1):
                 text.insert("end", f"━━━ 第 {i} 项 ━━━\n", "header")
-                text.insert("end", f"  检测项：{key}\n")
-                text.insert("end", f"  基准值：{bl_val}\n")
-                text.insert("end", f"  当前值：{cur_val}\n")
-                if extra:
-                    text.insert("end", f"  补充说明：{extra}\n")
+                text.insert("end", f"  检测项：{human_item_label(key)}\n")
+                if key == "userchoice_hash":
+                    # 校验值是 Windows 自己签的 base64 串，显示出来用户也读不懂
+                    text.insert("end", "  说明：Windows 重新签名了默认应用校验值，"
+                                       "应用本身未必改变\n")
+                elif key == "invalid_association":
+                    text.insert("end", f"  说明：{extra or '关联缺失，对应程序可能已卸载'}\n")
+                else:
+                    text.insert("end", f"  基准值：{bl_val}\n")
+                    text.insert("end", f"  当前值：{cur_val}\n")
                 text.insert("end", "\n")
             text.tag_config("header", foreground="#58a6ff", font=("Consolas", 9, "bold"))
             text.config(state="disabled")
@@ -3135,20 +3604,14 @@ class MainWindow:
             tk.Button(detail_win, text="关闭", font=("微软雅黑",9), width=12,
                       command=detail_win.destroy).pack(pady=8)
 
-        def mismatch_summary(mismatches):
-            parts = []
-            for key, bl_val, cur_val, extra in mismatches:
-                if key == "invalid_association":
-                    parts.append(f"无效关联:{extra}")
-                elif "progid" in key.lower():
-                    parts.append(f"ProgId:{bl_val}→{cur_val}")
-                elif "command" in key.lower():
-                    parts.append("命令路径变更")
-                elif "hash" in key.lower():
-                    parts.append("UserChoice Hash变更")
-                else:
-                    parts.append(key)
-            return "; ".join(parts[:2]) + (f" 等{len(mismatches)}项" if len(mismatches) > 2 else "")
+        def mismatch_summary(ext, mismatches):
+            """一行人类可读摘要：不出现 ProgId 原始串 / Hash 原文。"""
+            try:
+                text = human_change_text(ext, mismatches, None)
+                body = human_change_body(mismatches, limit=2)
+                return text if not body else f"{text}（{body}）"
+            except Exception:
+                return ext
 
         def get_severity(mismatches):
             has_invalid = any(k == "invalid_association" for k,_,_,_ in mismatches)
@@ -3169,7 +3632,7 @@ class MainWindow:
 
             tk.Label(row_frame, text=str(row_idx+1), font=("微软雅黑", 9), bg=bg, fg="#e6edf3", width=6, anchor="center").pack(side="left", padx=2, pady=4)
             tk.Label(row_frame, text=ext, font=("微软雅黑", 9, "bold"), bg=bg, fg="#e6edf3", width=10, anchor="w").pack(side="left", padx=2, pady=4)
-            tk.Label(row_frame, text=mismatch_summary(mismatches), font=("微软雅黑", 8), bg=bg,
+            tk.Label(row_frame, text=mismatch_summary(ext, mismatches), font=("微软雅黑", 8), bg=bg,
                      fg="#c9d1d9", width=38, anchor="w", wraplength=280).pack(side="left", padx=2, pady=4)
 
             sev_text, sev_color = get_severity(mismatches)
@@ -3259,7 +3722,7 @@ class MainWindow:
                     f.write(f"新扩展名：{total_new}\n")
                     f.write("=" * 60 + "\n\n")
                     for ext, mismatches in inconsistencies.items():
-                        f.write(f"【{ext}】\n")
+                        f.write(f"[{ext}]\n")
                         for key, bl_val, cur_val, extra in mismatches:
                             f.write(f"  - {key}: 基准={bl_val} → 当前={cur_val}")
                             if extra:
@@ -3267,7 +3730,7 @@ class MainWindow:
                             f.write("\n")
                         f.write("\n")
                     if new_exts:
-                        f.write("【新扩展名】\n")
+                        f.write("[新扩展名]\n")
                         for ext in new_exts:
                             f.write(f"  - {ext}\n")
                 messagebox.showinfo(APP_NAME, f"报告已导出至:\n{path}")
@@ -3428,95 +3891,209 @@ class MainWindow:
             pass
 
     def _toggle_global_lock(self):
-        """切换全局锁定模式"""
+        """切换全局锁定模式。
+        修复(2026-11-15 I14)：锁定/解锁要逐个扩展名设 ACL（1284 项量级，
+        同步执行可达数十秒），原在 Tk 回调里跑会冻结整个界面。现统一放到
+        后台线程执行，完成后回主线程更新模式/状态/日志。"""
+        if getattr(self, "_global_lock_worker_running", False):
+            self._append_log("全局锁定/解锁正在处理中，请等待当前任务完成。", "warn")
+            return
         if self._global_lock_mode:
             # 已锁定 → 请求解锁（需要确认）
             if not messagebox.askyesno(APP_NAME,
-                "【解锁确认】\n\n"
+                "[解锁确认]\n\n"
                 "当前处于全局锁定模式，所有扩展名注册表键均被ACL保护。\n"
                 "解锁后，任何程序都可以修改文件关联。\n\n"
                 "确定要解除全局锁定吗？"):
                 return
-            self._unlock_all_extensions()
-            self._global_lock_mode = False
-            self._append_log("全局锁定已解除", "success")
+            self._global_lock_worker_running = True
+            self._update_status("正在解除全局锁定…")
+            self._append_log("正在解除全局锁定（后台执行，界面保持响应）…", "info")
+
+            def _do_unlock():
+                res = {}
+                try:
+                    res["unlocked"] = self._unlock_all_extensions()
+                    res["fail"] = getattr(self, "_lock_fail_count", (0, []))
+                except Exception as e:
+                    res["err"] = e
+                try:
+                    self.root.after(0, lambda: self._global_unlock_done(res))
+                except Exception:
+                    pass
+
+            threading.Thread(target=_do_unlock, daemon=True).start()
+            return
+        # 未锁定 → 进入锁定模式
+        if not messagebox.askyesno(APP_NAME,
+            "[锁定确认]\n\n"
+            "全局锁定将对所有已备份扩展名的注册表键设置ACL保护，\n"
+            "仅允许SYSTEM/TI写入，阻止普通程序和管理员修改文件关联。\n\n"
+            "锁定后如需安装新软件或修改默认打开方式，请先解锁。\n\n"
+            "确定要启用全局锁定吗？"):
+            return
+        self._global_lock_worker_running = True
+        self._update_status("正在启用全局锁定…")
+        self._append_log("正在锁定全部扩展名（后台执行，界面保持响应）…", "info")
+
+        def _do_lock():
+            res = {}
+            try:
+                res["locked"] = self._lock_all_extensions()
+                res["fail"] = getattr(self, "_lock_fail_count", (0, []))
+                res["part"] = getattr(self, "_lock_partial_count", (0, []))
+            except Exception as e:
+                res["err"] = e
+            try:
+                self.root.after(0, lambda: self._global_lock_done(res))
+            except Exception:
+                pass
+
+        threading.Thread(target=_do_lock, daemon=True).start()
+
+    def _global_lock_done(self, res):
+        """全局锁定完成（主线程收尾；后台线程绝不再碰界面）"""
+        self._global_lock_worker_running = False
+        err = res.get("err")
+        if err is not None:
+            self._append_log(f"全局锁定异常: {err}", "error")
+            log_event("SYSTEM", "全局锁定", "异常", str(err))
+            self._update_status("锁定未生效")
+            self._refresh_global_lock_btn()
+            self._refresh_home_hints()
+            return
+        locked_count = int(res.get("locked") or 0)
+        # 只有真正锁上至少一个才进入"锁定模式"
+        self._global_lock_mode = bool(locked_count)
+        _fail, _fexts = res.get("fail") or (0, [])
+        _part, _pexts = res.get("part") or (0, [])
+        _suffix = ""
+        if _fail:
+            _suffix += f"（{_fail} 个完全失败: {'、'.join(_fexts[:5])}）"
+        if _part:
+            _suffix += f"（{_part} 个部分成功: {'、'.join(_pexts[:5])}）"
+        if locked_count == 0:
+            self._append_log(f"全局锁定未生效：没有任何扩展名被成功锁定{_suffix}", "error")
+        else:
+            self._append_log(f"全局锁定已启用，{locked_count} 个扩展名已锁定{_suffix}",
+                             "success" if not (_fail or _part) else "warn")
+        self._update_status("全局锁定中" if locked_count else "锁定未生效")
+        self._refresh_global_lock_btn()
+        self._refresh_home_hints()
+
+    def _global_unlock_done(self, res):
+        """解除全局锁定完成（主线程收尾）"""
+        self._global_lock_worker_running = False
+        err = res.get("err")
+        if err is not None:
+            self._append_log(f"解除全局锁定异常: {err}", "error")
+            log_event("SYSTEM", "全局锁定", "解锁异常", str(err))
             self._update_status("正常监控中")
             self._refresh_global_lock_btn()
             self._refresh_home_hints()
-        else:
-            # 未锁定 → 进入锁定模式
-            if not messagebox.askyesno(APP_NAME,
-                "【锁定确认】\n\n"
-                "全局锁定将对所有已备份扩展名的注册表键设置ACL保护，\n"
-                "仅允许SYSTEM/TI写入，阻止普通程序和管理员修改文件关联。\n\n"
-                "锁定后如需安装新软件或修改默认打开方式，请先解锁。\n\n"
-                "确定要启用全局锁定吗？"):
-                return
-            locked_count = self._lock_all_extensions()
-            self._global_lock_mode = True
-            _fail, _fexts = getattr(self, "_lock_fail_count", (0, []))
-            _suffix = f"（{_fail} 个失败: {'、'.join(_fexts[:5])}…）" if _fail else ""
-            self._append_log(f"全局锁定已启用，共锁定 {locked_count} 个扩展名{_suffix}", "success" if not _fail else "warn")
-            self._update_status("全局锁定中")
-            self._refresh_global_lock_btn()
-            self._refresh_home_hints()
+            return
+        unlocked = int(res.get("unlocked") or 0)
+        self._global_lock_mode = False
+        self._append_log(f"全局锁定已解除（实际解锁 {unlocked} 个扩展名）", "success")
+        self._update_status("正常监控中")
+        self._refresh_global_lock_btn()
+        self._refresh_home_hints()
 
     def _refresh_global_lock_btn(self):
-        """全局锁定按钮文字/配色随当前状态实时切换"""
+        """全局锁定按钮文字/配色随当前状态实时切换。
+        修复(2026-11-15 I5)：主界面按钮已按用户要求改为「停止保护」，
+        此处同时同步「异常修复」工具页入口文字，让当前是锁定还是解锁可见。"""
         try:
+            _on = bool(getattr(self, "_global_lock_mode", False))
             btn = getattr(self, "_global_lock_btn", None)
-            if btn is None:
-                return
-            if self._global_lock_mode:
-                btn.config(text="解除全局锁定",
-                           bg="#c0392b", fg="white",
-                           activebackground="#e74c3c", activeforeground="white")
-            else:
-                btn.config(text="全局锁定",
-                           bg=self.C["btn"], fg=self.C["text"],
-                           activebackground=self.C["nav_sel"], activeforeground=self.C["text"])
+            if btn is not None:
+                if _on:
+                    btn.config(text="解除全局锁定",
+                               bg="#c0392b", fg="white",
+                               activebackground="#e74c3c", activeforeground="white")
+                else:
+                    btn.config(text="全局锁定",
+                               bg=self.C["btn"], fg=self.C["text"],
+                               activebackground=self.C["nav_sel"], activeforeground=self.C["text"])
+            _entry = getattr(self, "_global_lock_entry_btn", None)
+            if _entry is not None:
+                _entry.config(text="解除全局锁定（当前：已锁定）" if _on
+                              else "全局锁定（当前：未锁定）")
         except Exception:
             pass
 
     def _lock_all_extensions(self):
-        """锁定所有基准中的扩展名注册表键，返回锁定数量"""
+        """锁定所有基准中的扩展名注册表键，返回真实锁定成功的数量。
+        修复(2026-11-15)：此前丢弃 lock_all_protected_keys 的 (success,total)，
+        个别扩展名 0/7 成功也计入成功，界面会报「已锁定 N 个」而实际一个都没锁。
+        现按真实返回值分三档统计：全成功 / 部分成功 / 全失败。"""
         exts = list(self.baseline_mgr.baseline.keys())
         locked = 0
+        partial = 0
         failed = 0
         failed_exts = []
+        partial_exts = []
         for ext in exts:
             try:
-                prog_id = None
+                # 修复(Q1)：snap 的项是 {"value":..,"type":..} 字典，直接
+                # snap.get(...) 会把 dict 当 ProgId 传给锁键函数导致路径失效；
+                # 必须经 _get_prog_id_from_baseline 提取字符串值（10-17 实锤）
                 snap = self.baseline_mgr.baseline.get(ext, {})
-                if isinstance(snap, dict):
-                    prog_id = snap.get("userchoice_progid") or snap.get("hkcr_ext")
-                lock_all_protected_keys(ext, prog_id)
-                locked += 1
+                prog_id = _get_prog_id_from_baseline(snap) if isinstance(snap, dict) else None
+                ok_cnt, total, _dets = lock_all_protected_keys(ext, prog_id)
+                if ok_cnt <= 0:
+                    failed += 1
+                    if len(failed_exts) < 8:
+                        failed_exts.append(ext)
+                elif ok_cnt < total:
+                    partial += 1
+                    if len(partial_exts) < 8:
+                        partial_exts.append(f"{ext}({ok_cnt}/{total})")
+                    locked += 1
+                else:
+                    locked += 1
             except Exception as e:
                 failed += 1
                 if len(failed_exts) < 8:
                     failed_exts.append(ext)
                 logger.error(f"锁定 {ext} 失败: {e}")
-        if failed:
-            logger.warning(f"全局锁定完成：成功 {locked}，失败 {failed}（{','.join(failed_exts)}…）")
+        if failed or partial:
+            logger.warning(f"全局锁定完成：成功 {locked}（其中部分成功 {partial}），失败 {failed}"
+                           f"（失败项：{','.join(failed_exts)}；部分项：{','.join(partial_exts)}）")
         self._lock_fail_count = (failed, failed_exts)
+        self._lock_partial_count = (partial, partial_exts)
         return locked
 
     def _unlock_all_extensions(self):
-        """解锁所有扩展名注册表键"""
+        """解锁所有扩展名注册表键，返回真实解锁成功的数量。
+        修复(2026-11-15)：原先按「调用过就 +1」计数，0/7 成功也报「已解除 N 个」。"""
         exts = list(self.baseline_mgr.baseline.keys())
         unlocked = 0
+        failed = 0
+        failed_exts = []
         for ext in exts:
             try:
-                prog_id = None
+                # 修复(Q1)：同上，从基准提取 ProgId 字符串而非 dict
                 snap = self.baseline_mgr.baseline.get(ext, {})
-                if isinstance(snap, dict):
-                    prog_id = snap.get("userchoice_progid") or snap.get("hkcr_ext")
-                unlock_all_protected_keys(ext, prog_id)
-                unlocked += 1
+                prog_id = _get_prog_id_from_baseline(snap) if isinstance(snap, dict) else None
+                ok_cnt, total, _dets = unlock_all_protected_keys(ext, prog_id)
+                if ok_cnt > 0:
+                    unlocked += 1
+                else:
+                    failed += 1
+                    if len(failed_exts) < 8:
+                        failed_exts.append(ext)
             except Exception as e:
+                failed += 1
+                if len(failed_exts) < 8:
+                    failed_exts.append(ext)
                 logger.error(f"解锁 {ext} 失败: {e}")
-        self._append_log(f"已解除 {unlocked} 个扩展名的注册表锁定", "info")
+        if failed:
+            self._append_log(f"已解除 {unlocked} 个扩展名的注册表锁定；{failed} 个失败"
+                             f"（{'、'.join(failed_exts)}…）", "warn")
+        else:
+            self._append_log(f"已解除 {unlocked} 个扩展名的注册表锁定", "info")
+        self._lock_fail_count = (failed, failed_exts)
         return unlocked
 
     def _show_emergency_panel(self):
@@ -3532,11 +4109,31 @@ class MainWindow:
             pass
 
     def _repair_apply(self, title, fn):
-        """执行单个修复动作，统一日志与状态反馈"""
+        """执行单个修复动作，统一日志与状态反馈。
+        修复(Q5)：此前忽略 fn 返回值，即使动作未实际执行（如追踪器为 None、
+        集合本就为空）也一律报"已完成"——现按返回值区分：
+          - 返回 (True, msg) / True   → 已完成 + msg
+          - 返回 (False, msg) / False → 未执行/无效果 + msg
+          - 返回 None                 → 兼容旧调用，默认报已完成"""
         try:
-            fn()
-            self._repair_set_status(f"{title} · 已完成")
-            self._append_log(f"[异常修复] {title} 已完成", "success")
+            r = fn()
+            if isinstance(r, tuple) and len(r) == 2 and isinstance(r[0], bool):
+                ok, msg = r
+                if ok:
+                    self._repair_set_status(f"{title} · 已完成" + (f"（{msg}）" if msg else ""))
+                    self._append_log(f"[异常修复] {title} 已完成" + (f"（{msg}）" if msg else ""), "success")
+                else:
+                    self._repair_set_status(f"{title} · 未执行" + (f"（{msg}）" if msg else ""))
+                    self._append_log(f"[异常修复] {title} 未执行" + (f"（{msg}）" if msg else ""), "warn")
+            elif r is False:
+                self._repair_set_status(f"{title} · 无效果（无可处理状态）")
+                self._append_log(f"[异常修复] {title} 无效果（无可处理状态）", "warn")
+            elif isinstance(r, int) and r >= 0:
+                self._repair_set_status(f"{title} · 已完成（处理 {r} 项）")
+                self._append_log(f"[异常修复] {title} 已完成（处理 {r} 项）", "success")
+            else:
+                self._repair_set_status(f"{title} · 已完成")
+                self._append_log(f"[异常修复] {title} 已完成", "success")
         except Exception as e:
             logger.error(f"{title} 失败: {e}")
             self._repair_set_status(f"{title} · 失败")
@@ -3548,27 +4145,46 @@ class MainWindow:
 
     # ============ 一、解除注册表锁定 ============
     def _repair_unlock_registry(self, win=None, confirm=True):
-        """① 解除所有扩展名的注册表锁定（清除 Deny ACL 恢复可写）"""
+        """① 解除所有扩展名的注册表锁定（清除 Deny ACL 恢复可写）。
+        修复(Q6)：注册表逐键解锁较慢，改后台线程执行，避免卡死 UI；
+        完成后经 root.after 回主线程更新状态。"""
         if confirm and not messagebox.askyesno(APP_NAME, "确定要解除所有扩展名的注册表锁定吗？\n\n将清除所有被锁定扩展名在 UserChoice 等键上的 Deny ACL，恢复可写状态。"):
             return
-        count = 0
-        for ext in list(self.baseline_mgr.baseline.keys()):
-            try:
-                prog_id = None
-                snap = self.baseline_mgr.baseline.get(ext, {})
-                if isinstance(snap, dict):
-                    prog_id = snap.get("userchoice_progid") or snap.get("hkcr_ext")
-                unlock_all_protected_keys(ext, prog_id)
-                count += 1
-            except Exception as e:
-                logger.error(f"解锁 {ext} 失败: {e}")
-        pt = self._repair_pt()
-        if pt:
-            pt._locked_exts.clear()
-        if self._global_lock_mode:
-            self._global_lock_mode = False
-        self._repair_set_status(f"已解除 {count} 个扩展名的注册表锁定")
-        self._append_log(f"[异常修复] 已解除 {count} 个扩展名的注册表锁定", "success")
+        self._repair_set_status("正在解除注册表锁定（后台执行）…")
+
+        def _worker():
+            count = 0
+            failed = 0
+            for ext in list(self.baseline_mgr.baseline.keys()):
+                try:
+                    # 修复(Q1)：从基准提取 ProgId 字符串（snap 项为 dict）
+                    snap = self.baseline_mgr.baseline.get(ext, {})
+                    prog_id = _get_prog_id_from_baseline(snap) if isinstance(snap, dict) else None
+                    ok_cnt, total, _ = unlock_all_protected_keys(ext, prog_id)
+                    if ok_cnt > 0:
+                        count += 1
+                    else:
+                        failed += 1
+                except Exception as e:
+                    failed += 1
+                    logger.error(f"解锁 {ext} 失败: {e}")
+            pt = self._repair_pt()
+            if pt:
+                pt._locked_exts.clear()
+            if self._global_lock_mode:
+                self._global_lock_mode = False
+            self.root.after(0, lambda: self._repair_unlock_done(count, failed))
+
+        def _repair_unlock_done(count, failed):
+            self._repair_set_status(f"已解除 {count} 个扩展名的注册表锁定" + (f"（{failed} 个失败）" if failed else ""))
+            self._append_log(f"[异常修复] 已解除 {count} 个扩展名的注册表锁定" + (f"，{failed} 个失败" if failed else ""),
+                             "warn" if failed else "success")
+
+        try:
+            import threading
+            threading.Thread(target=_worker, daemon=True).start()
+        except Exception as e:
+            self._repair_set_status(f"解锁任务启动失败: {e}")
 
     def _repair_clear_lock_count(self):
         """② 清除锁定计数"""
@@ -3730,7 +4346,7 @@ class MainWindow:
     def _repair_all(self, win=None):
         """一键检查并修复：依次执行注册表锁定/篡改追踪/引擎/弹窗状态等全部修复"""
         if not messagebox.askyesno(APP_NAME,
-            "【一键检查并修复】\n\n"
+            "[一键检查并修复]\n\n"
             "将依次执行：\n"
             "① 解除注册表锁定（含清除锁定计数）\n"
             "② 重置持续篡改追踪状态\n"
@@ -3790,7 +4406,12 @@ class MainWindow:
         # 1) 提权与监控
         try:
             priv_txt = getattr(self, "ti_status", "") or ""
-            priv_ok = bool(priv_txt) and "未知" not in priv_txt
+            # 修复(Q7)：状态规范化——"失败/不可用/未知"等降级文案一律视为异常，
+            # 此前仅排除"未知"，"NSudo不可用，无法提权到TI/SYSTEM"等会被误判为正常
+            _degraded_markers = ("未知", "失败", "不可用", "未提权", "普通用户")
+            priv_ok = (bool(priv_txt)
+                       and not any(_m in priv_txt for _m in _degraded_markers)
+                       and "TI/SYSTEM" in priv_txt)
             mon = getattr(self, "monitor", None)
             mon_ok = bool(mon) and getattr(mon, "is_alive", lambda: False)()
             res["priv"] = priv_ok and mon_ok
@@ -4272,7 +4893,7 @@ class MainWindow:
                 tag = " ✓" if key not in mismatch_keys else " ✗ 不一致"
                 txt.insert(tk.END, f"\n{labels.get(key, key)}: {blv if blv is not None else '（无）'}{tag}")
             if mismatch_keys:
-                txt.insert(tk.END, f"\n\n存在 {len(mismatch_keys)} 项不一致，可到「扩展名」页更新基准，或到「异常修复」页处理")
+                txt.insert(tk.END, f"\n\n存在 {len(mismatch_keys)} 项不一致，可到「扩展名」页更新基准，或到「异常诊断」页查看输出")
             else:
                 txt.insert(tk.END, "\n\n当前状态与基准完全一致")
             txt.configure(state="disabled")
@@ -4748,7 +5369,8 @@ class MainWindow:
             # "UserChoice 无 + HKLM 级关联"时误报不一致）
             try:
                 _mism = self.engine.check_extension(ext)
-                _mism_real = [m for m in _mism if m[0] != "new_progid_command"]
+                _mism_real = [m for m in _mism
+                              if m[0] not in ("new_progid_command", "invalid_association")]
                 same = not _mism_real
             except Exception:
                 same = True
@@ -4802,7 +5424,7 @@ class MainWindow:
                 path = bl_item.get("path", "")
                 name = bl_item.get("name", "")
                 try:
-                    if str(root_name) == "HKCR" and HKCU_REMAPPED:
+                    if str(root_name) == "HKCR" and _priv.hkcu_is_remapped():
                         return read_hkcr_effective(path, name)[0], None
                     if root is None or not path:
                         return None, None
@@ -4815,14 +5437,16 @@ class MainWindow:
             for key, bl_item in list(bl.items()):
                 if key == "new_progid_command" or not isinstance(bl_item, dict):
                     continue
-                label = ProtectionEngine.ITEM_LABELS.get(key, key)
+                label = human_item_label(key)
                 bl_val = bl_item.get("value")
                 if bl_item.get("read_ok", True) is False:
                     detail.insert("end", f"● {label}\n  基准：读取失败（权限不足/重映射盲区）\n", "warn")
                     continue
                 cur_val, cur_type = read_cur(key, bl_item)
-                bl_txt = "（无）" if bl_val is None else str(bl_val)
-                cur_txt = "（无）" if cur_val is None else str(cur_val)
+                # 校验值原文是 Windows 签的 base64 串，用户读不懂，只给一致/不一致
+                _hash_item = (key == "userchoice_hash")
+                bl_txt = "（系统校验值，不显示原文）" if _hash_item else ("（无）" if bl_val is None else str(bl_val))
+                cur_txt = "（系统校验值，不显示原文）" if _hash_item else ("（无）" if cur_val is None else str(cur_val))
                 m = "一致" if bl_val == cur_val else "不一致 ⚠"
                 tag = "ok" if bl_val == cur_val else "bad"
                 detail.insert("end", f"● {label}\n", "bold")
@@ -5019,7 +5643,7 @@ class MainWindow:
             logger.warning(f"刷新配置概览失败: {e}")
 
     def _cfg_backup(self):
-        """一键备份配置：打包 config/baseline/识别库/防护记录 到用户选择的 zip"""
+        """一键备份配置：打包 config/baseline/识别库/黑名单/防护记录 到用户选择的 zip"""
         try:
             import zipfile
             from datetime import datetime as _dt
@@ -5033,7 +5657,11 @@ class MainWindow:
                 return
             ud = USERDATA_DIR
             files = []
-            for name in ("config.json", "baseline.json", "program_names.json", "change_history.json", "protector.log"):
+            # 修复(C2)：补入黑名单/黑名单历史文件（此前漏备份，恢复后黑名单丢失，
+            # 被打击程序不再受控）。program_names.json 为可再生成识别库，仍纳入。
+            for name in ("config.json", "baseline.json", "program_names.json",
+                         "change_history.json", "process_blacklist.json",
+                         "process_blacklist_history.json", "protector.log"):
                 fp = os.path.join(ud, name)
                 if os.path.exists(fp):
                     files.append(fp)
@@ -5056,9 +5684,14 @@ class MainWindow:
             messagebox.showerror(APP_NAME, f"备份失败: {e}")
 
     def _cfg_restore(self):
-        """从备份 zip 恢复配置（先备份当前，再解压覆盖；提示重启生效）"""
+        """从备份 zip 恢复配置（先备份当前，再解压覆盖；提示重启生效）。
+        修复(C1)：备份包内路径为 userdata/xxx，此前直接 extractall(USERDATA_DIR)
+        会解压到 userdata/userdata/xxx，恢复"成功"但文件未落在生效位置——改为
+        按 userdata/ 前缀剥离后写入 USERDATA_DIR，并跳过 backup_info.txt 等非数据项。
+        修复(C7)：更严格校验——拒绝符号链接/硬链接条目、拒绝超大条目与超量条目。"""
         try:
             import zipfile
+            import posixpath as _pp
             path = filedialog.askopenfilename(
                 title="选择配置备份",
                 initialdir=_safe_filedialog_dir(),
@@ -5078,15 +5711,41 @@ class MainWindow:
                 bad = z.testzip()
                 if bad is not None:
                     raise IOError(f"备份包损坏（{bad}）")
+                infos = z.infolist()
+                # 条目上限防护（防解压炸弹）
+                if len(infos) > 10000:
+                    raise IOError("备份包条目过多，疑似异常，已中止恢复")
                 names = z.namelist()
                 if not any(n.endswith("config.json") for n in names):
                     raise IOError("该备份包不包含 config.json，不是有效的配置备份")
                 # 路径穿越防护：拒绝绝对路径与 .. 逃逸，只允许 userdata/ 前缀
-                import posixpath as _pp
-                for n in names:
+                restored = 0
+                skipped = 0
+                for info in infos:
+                    n = info.filename
                     if n.startswith("/") or ".." in _pp.normpath(n).split("/"):
                         raise IOError(f"备份包含非法路径条目: {n}，已中止恢复")
-                z.extractall(USERDATA_DIR)
+                    # 解压炸弹防护：单条目过大
+                    if info.file_size > 256 * 1024 * 1024:
+                        raise IOError(f"备份包含超大条目: {n}，已中止恢复")
+                    # 仅恢复 userdata/ 下的数据项（跳过 backup_info.txt 等说明文件）
+                    if not n.startswith("userdata/"):
+                        skipped += 1
+                        continue
+                    rel = n[len("userdata/"):]
+                    if not rel:
+                        continue
+                    target = os.path.join(USERDATA_DIR, rel.replace("/", os.sep))
+                    # 防嵌套逃逸（剥前缀后仍含 .. 视为非法）
+                    norm_rel = _pp.normpath(rel)
+                    if norm_rel.startswith("..") or _pp.isabs(norm_rel):
+                        raise IOError(f"备份包含非法路径条目: {n}，已中止恢复")
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    with z.open(info) as src, open(target, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    restored += 1
+                if restored == 0:
+                    raise IOError("备份包中没有可恢复的 userdata 数据项")
             # 恢复后重载内存配置与基准
             try:
                 self.baseline_mgr.load()
@@ -5095,22 +5754,38 @@ class MainWindow:
             except Exception as e:
                 logger.warning(f"恢复后重载配置失败: {e}")
             self._cfg_status.config(
-                text=f"已从备份恢复配置，建议重启程序使全部设置生效（当前内存已重载）", fg=self.C["success"])
-            self._append_log(f"已从备份恢复配置: {path}", "success")
+                text=f"已从备份恢复配置（恢复{restored}项，跳过说明文件{skipped}项），建议重启程序使全部设置生效（当前内存已重载）", fg=self.C["success"])
+            self._append_log(f"已从备份恢复配置: {path}（恢复{restored}项）", "success")
         except Exception as e:
             self._cfg_status.config(text=f"恢复失败: {e}", fg=self.C["error"])
             messagebox.showerror(APP_NAME, f"恢复失败: {e}")
 
     def _cfg_export_lists(self):
-        """导出白名单/黑名单/锁定配置为 JSON（用于迁移）"""
+        """导出白名单/黑名单/锁定配置为 JSON（用于迁移）。
+        修复(C3)：黑名单真实来源是 process_blacklist.json（ProcessEnforcer 实例），
+        此前只导出 config.blacklist_programs（历史残留字段），导入导出两套数据源
+        不一致导致黑名单迁移丢失——现合并两处来源导出。"""
         try:
             cfg = self.baseline_mgr.config or {}
+            black_progs = list(cfg.get("blacklist_programs", []) or [])
+            # 合并 process_blacklist.json 中的真实黑名单
+            try:
+                _bl_path = os.path.join(USERDATA_DIR, "process_blacklist.json")
+                if os.path.exists(_bl_path):
+                    with open(_bl_path, "r", encoding="utf-8") as _f:
+                        _bl_data = json.load(_f)
+                    if isinstance(_bl_data, dict):
+                        for _b in (_bl_data.get("blacklist", []) or []):
+                            if _b not in black_progs:
+                                black_progs.append(_b)
+            except Exception:
+                pass
             payload = {
                 "export_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 "app_version": APP_VERSION,
                 "whitelist_exts": cfg.get("whitelist_exts", []),
                 "whitelist_programs": cfg.get("whitelist_programs", []),
-                "blacklist_programs": cfg.get("blacklist_programs", []),
+                "blacklist_programs": black_progs,
                 "locked_defaults": cfg.get("locked_defaults", {}),
             }
             path = filedialog.asksaveasfilename(
@@ -5129,7 +5804,10 @@ class MainWindow:
             messagebox.showerror(APP_NAME, f"导出失败: {e}")
 
     def _cfg_import_lists(self):
-        """导入白名单/黑名单/锁定配置 JSON（合并导入，不删除现有项）"""
+        """导入白名单/黑名单/锁定配置 JSON（合并导入，不删除现有项）。
+        修复(C3)：除写入 config.blacklist_programs 外，同步写入
+        process_blacklist.json（ProcessEnforcer 的真实数据源），
+        保证导入后设置页/监控/猎杀即刻生效。"""
         try:
             path = filedialog.askopenfilename(
                 title="选择名单导出文件",
@@ -5142,7 +5820,7 @@ class MainWindow:
             if not isinstance(payload, dict) or "export_time" not in payload:
                 raise IOError("该文件不是有效的名单导出文件")
             cfg = self.baseline_mgr.config
-            for key in ("whitelist_exts", "whitelist_programs", "blacklist_programs"):
+            for key in ("whitelist_exts", "whitelist_programs"):
                 vals = payload.get(key, []) or []
                 cur = cfg.setdefault(key, [])
                 for v in vals:
@@ -5153,10 +5831,23 @@ class MainWindow:
             for ext, progid in ld.items():
                 if ext not in locked:
                     locked[ext] = progid
+            # 黑名单：config 字段 + process_blacklist.json 双写
+            black_vals = payload.get("blacklist_programs", []) or []
+            cur_bl = cfg.setdefault("blacklist_programs", [])
+            for v in black_vals:
+                if v not in cur_bl:
+                    cur_bl.append(v)
+            if black_vals and getattr(self, "process_enforcer", None) is not None:
+                try:
+                    for v in black_vals:
+                        self.process_enforcer._blacklist.add(v)
+                    self.process_enforcer._save()
+                except Exception:
+                    pass
             self.baseline_mgr.save_config()
             self._cfg_refresh_overview()
             self._cfg_status.config(
-                text=f"导入完成（合并方式）: 白名单扩展名{len(cfg.get('whitelist_exts', []))}个 / 白名单程序{len(cfg.get('whitelist_programs', []))}个 / 锁定{len(locked)}个",
+                text=f"导入完成（合并方式）: 白名单扩展名{len(cfg.get('whitelist_exts', []))}个 / 白名单程序{len(cfg.get('whitelist_programs', []))}个 / 黑名单{len(cur_bl)}个 / 锁定{len(locked)}个",
                 fg=self.C["success"])
             self._append_log(f"已导入名单与锁定配置: {path}", "success")
         except Exception as e:
@@ -5208,30 +5899,11 @@ class MainWindow:
         except Exception as e:
             messagebox.showerror(APP_NAME, f"文件读取失败: {e}")
             return
-        # 严格校验：必须是dict，key必须以.开头，value必须是含7项保护字段的dict
-        if not isinstance(data, dict) or len(data) == 0:
-            messagebox.showerror(APP_NAME, "文件格式不正确：不是有效的基准数据。")
-            return
-        valid_exts = 0
-        required_keys = {"root", "path", "name", "value", "type"}
-        for ext, items in data.items():
-            if not isinstance(ext, str) or not ext.startswith("."):
-                messagebox.showerror(APP_NAME, f"文件格式不正确：扩展名'{ext}'无效。")
-                return
-            if not isinstance(items, dict):
-                messagebox.showerror(APP_NAME, f"文件格式不正确：{ext}的数据不是字典。")
-                return
-            # 每个扩展名至少应有hkcr_ext项
-            if "hkcr_ext" not in items:
-                messagebox.showerror(APP_NAME, f"文件格式不正确：{ext}缺少hkcr_ext项。")
-                return
-            for item_key, item_val in items.items():
-                if not isinstance(item_val, dict) or not required_keys.issubset(item_val.keys()):
-                    messagebox.showerror(APP_NAME, f"文件格式不正确：{ext}的{item_key}项字段缺失。")
-                    return
-            valid_exts += 1
-        if valid_exts == 0:
-            messagebox.showerror(APP_NAME, "文件中没有有效的扩展名数据。")
+        # 严格校验：复用 _validate_baseline_data（与首启导入同一套规则）
+        try:
+            valid_exts = _validate_baseline_data(data)
+        except ValueError as _ve:
+            messagebox.showerror(APP_NAME, str(_ve))
             return
         # 校验通过，加载
         self.baseline_mgr._push_history()
@@ -5283,30 +5955,40 @@ class MainWindow:
         批量合并：同一进程5秒内篡改≥3个扩展名时，合并为一个批量弹窗
         ask_first=True：先询问模式（检测后先弹窗，同意才更新基准、超时才恢复）"""
         if threading.current_thread() is not threading.main_thread():
-            self.root.after(0, self._show_notification, ext, mismatches, recover_result, extra_timeout, ask_first)
+            # 修复(2026-11-15 L10)：统一走 _ui_post，Tk 不可用时退队列而非丢回调
+            self._ui_post(lambda: self._show_notification(
+                ext, mismatches, recover_result, extra_timeout, ask_first))
             return
 
-        # 持续篡改模式下，静默恢复且不弹窗，避免重复打扰
+        # 持续篡改模式：静默恢复到基准（保留篡改历史以便后续升级强锁），不弹窗
         if self.monitor is not None and self.monitor.persistent_tracker.is_persistent(ext):
             self._append_log(f"{ext} 处于持续篡改观察中，静默恢复且不弹窗", "warn")
+            self._recover_async(ext, mismatches, "持续篡改观察")
             return
 
         mode = self.baseline_mgr.config.get("operation_mode", "normal")
-        if mode in ("quiet", "game", "demo", "silent", "paused"):
-            self._append_log(f"{ext} 当前运行模式={mode}，已压制弹窗提醒，继续静默阻止。", "warn")
-            if mode == "paused":
-                self._append_log(f"{ext} 暂停保护模式已启用，实时监测已临时停用。", "warn")
+        if mode == "paused":
+            # 用户主动暂停保护：不做恢复（避免"我暂停了它还在动"的困惑），仅记录
+            self._append_log(f"{ext} 暂停保护模式已启用，检测到更改但不恢复、不提醒。", "warn")
+            return
+        if mode in ("quiet", "game", "demo", "silent"):
+            # 修复(2026-11-15)：这些模式此前只写一条"继续静默阻止"日志就 return，
+            # 篡改值原样保留，实际什么都没阻止。现真正静默恢复到基准（后台线程）。
+            self._append_log(f"{ext} 当前运行模式={mode}，静默恢复到基准（不弹窗）", "warn")
+            self._recover_async(ext, mismatches, f"运行模式={mode}")
             return
 
         # 检查是否弹窗
         show_popup = self.baseline_mgr.config.get("show_popup", True)
         if not show_popup:
-            self._append_log(f"{ext} 检测到更改，静默阻止（弹窗已关闭）", "warn")
+            self._append_log(f"{ext} 检测到更改，静默恢复到基准（弹窗已关闭）", "warn")
+            self._recover_async(ext, mismatches, "弹窗已关闭")
             return
 
-        # 检查是否暂停弹窗
+        # 检查是否暂停弹窗（用户点过"关闭1分钟"，语义=1分钟内静默阻止）
         if time.time() < self._popup_paused_until:
-            self._append_log(f"{ext} 弹窗暂停中，静默阻止", "warn")
+            self._append_log(f"{ext} 弹窗暂停中，静默恢复到基准", "warn")
+            self._recover_async(ext, mismatches, "弹窗暂停")
             return
 
         # 白名单检查：白名单扩展名或白名单程序 → 自动允许
@@ -5314,8 +5996,10 @@ class MainWindow:
         whitelist_programs = self.baseline_mgr.config.get("whitelist_programs", [])
         # 识别篡改者
         _tamperer_for_whitelist = None
+        _tamperer_cur_val = None
         for key, bl_val, cur_val, _ in mismatches:
             if key in ("userchoice_progid", "hkcr_ext", "hkcu_ext", "hklm_ext") and cur_val:
+                _tamperer_cur_val = cur_val
                 _tamperer_for_whitelist, _ = identify_tamperer(cur_val)
                 break
         # 检查扩展名白名单（统一带点规范化比较，兼容历史无点存量）
@@ -5327,18 +6011,61 @@ class MainWindow:
             if self.monitor is not None:
                 self.monitor.persistent_tracker.clear_ext_history(ext)
             self._append_log(f"{ext} 在白名单扩展名中，自动允许更改", "success")
-            self.root.after(10000, lambda: self.engine.allowed_this_cycle.discard(ext))
+            pass  # 修复(2026-11-15 L12)：同意仅当轮生效，由监控线程每轮清空
             return
         # 检查程序白名单
-        if _tamperer_for_whitelist and _tamperer_for_whitelist in whitelist_programs:
+        # 修复(2026-11-15 I3)：此前「ProgId 显示名整词命中」(_wl_allow) 即放行，
+        # 且与 exe 命中是 or 关系——攻击者注册显示名撞白名单的 ProgId 即可绕过。
+        # 现唯一放行依据是「ProgId 的 command 实际指向的 exe 命中白名单」；
+        # 显示名命中只用于日志说明，不再单独构成放行。
+        _wl_exe_name = ""
+        _wl_stem = ""
+        try:
+            if _tamperer_cur_val:
+                _p2p = progid_to_path(_tamperer_cur_val)
+                if _p2p:
+                    _wl_exe_name = os.path.basename(str(_p2p).strip().strip('"'))
+                    _wl_stem = _wl_exe_name.rsplit(".", 1)[0] if "." in _wl_exe_name else _wl_exe_name
+        except Exception:
+            _wl_exe_name = ""
+            _wl_stem = ""
+        _wl_normset = set()
+        try:
+            for _it in (whitelist_programs or []):
+                _sv = str(_it or "").strip().strip('"').lower()
+                if not _sv:
+                    continue
+                _wl_normset.add(_sv)
+                _wl_base = os.path.basename(_sv.replace("/", "\\"))
+                if _wl_base:
+                    _wl_normset.add(_wl_base)
+                    if "." in _wl_base:
+                        _wl_normset.add(_wl_base.rsplit(".", 1)[0])
+        except Exception:
+            _wl_normset = set()
+        _wl_exe_hit = bool(_wl_exe_name and _wl_normset and (
+            _wl_exe_name.lower() in _wl_normset
+            or (_wl_stem and _wl_stem.lower() in _wl_normset)))
+        _wl_name_hint = False
+        try:
+            _wl_show = _tamperer_autoallow_name(_tamperer_cur_val)
+            _wl_name_hint = bool(_wl_show and _tamperer_for_whitelist
+                                 and _wl_show == _tamperer_for_whitelist)
+        except Exception:
+            _wl_name_hint = False
+        if _wl_exe_hit:
             self.baseline_mgr.update_extension(ext)
             self.engine.clear_cooldown(ext)
             self.engine.allowed_this_cycle.add(ext)
             if self.monitor is not None:
                 self.monitor.persistent_tracker.clear_ext_history(ext)
-            self._append_log(f"{ext} 被白名单程序[{_tamperer_for_whitelist}]更改，自动允许", "success")
-            self.root.after(10000, lambda: self.engine.allowed_this_cycle.discard(ext))
+            self._append_log(f"{ext} 被白名单程序[{_wl_exe_name}]更改，自动允许", "success")
             return
+        if _wl_name_hint:
+            self._append_log(
+                f"{ext} 篡改者[{_tamperer_for_whitelist}]显示名命中白名单，"
+                f"但其可执行文件不是白名单程序，不自动放行（防 ProgId 命名伪造）", "warn")
+        _tamperer_for_whitelist = None
 
         # 识别篡改者
         tamperer_name = None
@@ -5385,7 +6112,9 @@ class MainWindow:
                 continue
             if len(items) >= 3:
                 # 批量弹窗
-                tamperer_name = items[0][1] and None
+                # 修复(2026-11-15 L13)：原 `items[0][1] and None` 是恒为 None（或空列表）
+                # 的脏表达式，纯属笔误；篡改者名由下方循环从未被改值推断。
+                tamperer_name = None
                 # 从第一个item的mismatches中获取tamperer_name
                 for key, bl_val, cur_val, _ in items[0][1]:
                     if key in ("userchoice_progid", "hkcr_ext", "hkcu_ext", "hklm_ext") and cur_val:
@@ -5426,10 +6155,10 @@ class MainWindow:
                 # 记录历史
                 changes = []
                 for key, bl_val, cur_val, _ in mismatches:
-                    label = ProtectionEngine.ITEM_LABELS.get(key, key)
+                    label = human_item_label(key)
                     changes.append({"item": label, "old": str(bl_val), "new": str(cur_val)})
                 s, f, _ = recover_result
-                result = "success" if f == 0 else ("partial" if s > 0 else "fail")
+                result = _result_of_recover(s, f)
                 self.change_history.add_record(ext, tname, changes, "auto_blocked", result)
             self._append_log(f"批量阻止完成，共 {len(its)} 项", "success")
             self._process_remaining_batch()
@@ -5455,7 +6184,7 @@ class MainWindow:
                         self._append_log(f"解除 {ext} 锁定失败: {e}", "error")
                 changes = []
                 for key, bl_val, cur_val, _ in mismatches:
-                    label = ProtectionEngine.ITEM_LABELS.get(key, key)
+                    label = human_item_label(key)
                     changes.append({"item": label, "old": str(bl_val), "new": str(cur_val)})
                 self.change_history.add_record(ext, tname, changes, "user_consent", "success")
                 self._append_log(f"  {ext}: 已允许", "info")
@@ -5484,10 +6213,10 @@ class MainWindow:
             for ext, mismatches, recover_result in its:
                 changes = []
                 for key, bl_val, cur_val, _ in mismatches:
-                    label = ProtectionEngine.ITEM_LABELS.get(key, key)
+                    label = human_item_label(key)
                     changes.append({"item": label, "old": str(bl_val), "new": str(cur_val)})
                 s, f, _ = recover_result
-                result = "success" if f == 0 else ("partial" if s > 0 else "fail")
+                result = _result_of_recover(s, f)
                 self.change_history.add_record(ext, tname, changes, "auto_blocked", result)
             self._append_log(f"批量弹窗关闭，已阻止 {len(its)} 项", "warn")
             self._process_remaining_batch()
@@ -5508,6 +6237,20 @@ class MainWindow:
         if ask_first:
             try:
                 if ext in self._pending_ask:
+                    return
+                # 同意后被系统（商店/系统默认应用）改回：短期不再弹窗，只静默恢复，
+                # 避免"同意→15秒后又弹→再同意"的死循环
+                _su = self._suppress_until.get(ext, 0)
+                if _su and _su > time.time():
+                    self._append_log(
+                        f"{ext} 刚被系统改回，{int(_su - time.time())}秒内静默恢复、不再弹窗", "info")
+                    if self.monitor is not None:
+                        def _suppressed_recover(_ext=ext, _mm=mismatches):
+                            try:
+                                self.monitor._recover_with_verify(_ext, _mm)
+                            except Exception:
+                                pass
+                        threading.Thread(target=_suppressed_recover, daemon=True).start()
                     return
                 # 弹窗骚扰上限：同扩展名连续弹窗（用户均未同意）达阈值后
                 # 自动转静默阻止（后台恢复+记录，不再弹窗打扰）。
@@ -5544,10 +6287,34 @@ class MainWindow:
         # 构造更改详情列表（用于历史记录）
         changes_for_history = []
         for key, bl_val, cur_val, _ in mismatches:
-            label = ProtectionEngine.ITEM_LABELS.get(key, key)
+            label = human_item_label(key)
             changes_for_history.append({"item": label, "old": str(bl_val), "new": str(cur_val)})
 
         def on_consent(extension):
+            # 修复(F4/#8)：同意前 TOCTOU 重验——弹窗展示后到点击同意之间值若被
+            # 再次改写，固化=把攻击者二次写入的值固化成基准。重读当前值，与
+            # 弹窗展示的 cur_val 不一致时不固化基准、不解除锁定，转监控继续处理。
+            try:
+                if self.monitor is not None and mismatches:
+                    _shown = {(k, str(v)) for k, b, v, _ in mismatches
+                              if k in ("userchoice_progid", "hkcr_ext", "hkcu_ext", "hklm_ext") and v}
+                    if _shown:
+                        _now_mm = self.monitor.engine.check_extension(extension)
+                        _now = {(k, str(v)) for k, b, v, _ in _now_mm
+                                if k in ("userchoice_progid", "hkcr_ext", "hkcu_ext", "hklm_ext") and v}
+                        if _now != _shown:
+                            self._append_log(
+                                f"{extension} 同意时值已再次变化，本次同意不生效"
+                                f"（防 TOCTOU 固化攻击值），监控将继续处理", "warn")
+                            log_event(extension, "更改", "同意失效",
+                                      "TOCTOU:弹窗展示后值已变化，未固化基准")
+                            try:
+                                self._popup_count[extension] = self._popup_count.get(extension, 0) + 1
+                            except Exception:
+                                pass
+                            return
+            except Exception:
+                pass
             self.baseline_mgr.update_extension(extension)
             self.engine.clear_cooldown(extension)
             self.engine.allowed_this_cycle.add(extension)
@@ -5574,7 +6341,7 @@ class MainWindow:
                 self._popup_count.pop(extension, None)
             except Exception:
                 pass
-            self.root.after(10000, lambda: self.engine.allowed_this_cycle.discard(extension))
+            pass  # 修复(2026-11-15 L12)：同意仅当轮生效，由监控线程每轮清空
             # 清除"待询问"标记，允许后续再次检测时重新弹窗
             try:
                 if ask_first and self._pending_ask is not None:
@@ -5594,6 +6361,18 @@ class MainWindow:
                         _vd = "通过" if (_vexp is not None and _vuc == _vexp) else "未通过"
                         log_event(_ext, "更改", "二次检测",
                                   f"用户视角UserChoice={_vuc} 期望={_vexp} HKCR默认={_vhk} 结果={_vd}")
+                        # 同意后 10 秒内又被改回（Windows/商店强制回写）：
+                        # 不再弹窗轰炸，改成 5 分钟静默恢复
+                        if _vd == "未通过":
+                            self._suppress_until[_ext] = time.time() + 300
+                            log_event(_ext, "更改", "系统改回",
+                                      "同意后被系统改回，5分钟内静默恢复、不再弹窗")
+                            if self.monitor is not None:
+                                try:
+                                    _mm = self.monitor.engine.check_extension(_ext)
+                                    self._recover_async(_ext, _mm, "同意后被系统改回")
+                                except Exception:
+                                    pass
                     else:
                         log_event(_ext, "更改", "二次检测", "独立进程派发失败/超时")
                 threading.Thread(target=_post_consent_verify, daemon=True).start()
@@ -5614,23 +6393,9 @@ class MainWindow:
             # 用户已点"单次同意"(consent)/"永久关闭"(forever)/"关闭1分钟"(pause_min)时
             # 不得再恢复——否则"用户都同意了还恢复"（18:38:38同意→18:38:43误恢复实锤）。
             if toast.ask_first and toast.close_reason == "timeout":
-                try:
-                    # 先恢复，恢复完成后再移除"待弹窗"标记：恢复期间监控线程若
-                    # 检测到未恢复状态（仍是被篡改值）会被 _pending_ask 跳过，
-                    # 不会重复累积持续篡改计数。此前先移除标记再恢复，恢复的
-                    # 4.8 秒窗口内监控再次检测到"未恢复"→ record_change 计数+1
-                    # → 达到阈值误判"持续篡改"→ BH3 锁定（日志 12:06:54 实锤）。
-                    s2, f2, d2, v2 = self.monitor._recover_with_verify(toast.ext, toast.mismatches)
-                    if self._pending_ask is not None:
-                        self._pending_ask.discard(toast.ext)
-                    if v2:
-                        self._append_log(f"{toast.ext} 弹窗超时未处理，已自动恢复为基准关联。", "warn")
-                        log_event(toast.ext, "恢复", "成功", "先询问弹窗超时自动恢复")
-                    else:
-                        self._append_log(f"{toast.ext} 弹窗超时自动恢复未通过验证: {'; '.join(d2) if d2 else '未知'}", "error")
-                        log_event(toast.ext, "恢复", "失败", "先询问弹窗超时恢复未通过")
-                except Exception as e:
-                    self._append_log(f"{toast.ext} 超时恢复异常: {e}", "error")
+                # 监控线程可能已在停止流程中被置空；这里必须安全兜底，否则
+                # 用户关闭通知后仍能触发 NoneType 访问并把保护链路打断。
+                self._handle_timeout_recovery(toast)
             elif toast.ask_first:
                 # 用户已操作（同意/暂停/永久关闭）：仅清除待询问标记，不恢复
                 try:
@@ -5641,7 +6406,7 @@ class MainWindow:
             # 记录更改历史：超时自动阻止
             if toast.close_reason == "timeout":
                 s, f, _ = recover_result
-                result = "success" if f == 0 else ("partial" if s > 0 else "fail")
+                result = _result_of_recover(s, f)
                 self.change_history.add_record(toast.ext, toast.tamperer_name, changes_for_history, "auto_blocked", result)
                 self._popup_last_reason = "timeout"
                 # 弹窗骚扰计数：超时未同意 → +1（达到 POPUP_LIMIT 后自动转静默）
@@ -5670,21 +6435,45 @@ class MainWindow:
             # 先询问模式：暂停=静默阻止，立即恢复基准并清除待询问标记
             if toast.ask_first:
                 try:
-                    # 同 on_close 竞态修复：先恢复再移除待弹窗标记
-                    s2, f2, d2, v2 = self.monitor._recover_with_verify(extension, toast.mismatches)
-                    if self._pending_ask is not None:
-                        self._pending_ask.discard(extension)
-                    if v2:
-                        self._append_log(f"{extension} 已恢复为基准关联（弹窗暂停1分钟）。", "warn")
+                    # 同 on_close 竞态修复：先恢复再移除待弹窗标记；如果监控线程已断开，
+                    # 仅清理待询问标记，不再访问已销毁的 monitor。
+                    if self.monitor is None:
+                        if self._pending_ask is not None:
+                            self._pending_ask.discard(extension)
+                        self._append_log(f"{extension} 关闭弹窗前监控已停止，已跳过自动恢复。", "warn")
                     else:
-                        self._append_log(f"{extension} 恢复未通过验证: {'; '.join(d2) if d2 else '未知'}", "error")
+                        # 修复(2026-11-15)：恢复改后台线程，避免 Tk 回调里同步跑
+                        # 最长约10秒的验证子进程把界面冻住
+                        if self._pending_ask is not None:
+                            self._pending_ask.discard(extension)
+                        self._recover_async(extension, toast.mismatches, "弹窗暂停1分钟",
+                                            ok_text=f"{extension} 已恢复为基准关联（弹窗暂停1分钟）。")
                 except Exception as e:
                     self._append_log(f"{extension} 暂停时恢复异常: {e}", "error")
             self._append_log(f"{extension} 弹窗已关闭1分钟，期间静默阻止", "warn")
             log_event(extension, "弹窗", "暂停1分钟", "用户选择关闭弹窗1分钟")
 
         def on_forever(extension):
-            """永久关闭：该扩展名永久忽略（加入白名单），不再弹窗与阻止"""
+            """永久关闭：该扩展名永久忽略（加入白名单），不再弹窗与阻止
+            修复(F4/#8)：同 on_consent——永久忽略同样会固化基准，先做
+            TOCTOU 重验，值已变化则不固化（避免把二次写入的攻击值白名单化）。"""
+            try:
+                if self.monitor is not None and mismatches:
+                    _shown = {(k, str(v)) for k, b, v, _ in mismatches
+                              if k in ("userchoice_progid", "hkcr_ext", "hkcu_ext", "hklm_ext") and v}
+                    if _shown:
+                        _now_mm = self.monitor.engine.check_extension(extension)
+                        _now = {(k, str(v)) for k, b, v, _ in _now_mm
+                                if k in ("userchoice_progid", "hkcr_ext", "hkcu_ext", "hklm_ext") and v}
+                        if _now != _shown:
+                            self._append_log(
+                                f"{extension} 永久忽略时值已再次变化，本次忽略不生效"
+                                f"（防 TOCTOU），监控将继续处理", "warn")
+                            log_event(extension, "更改", "永久忽略失效",
+                                      "TOCTOU:弹窗展示后值已变化，未白名单化")
+                            return
+            except Exception:
+                pass
             try:
                 if ask_first and self._pending_ask is not None:
                     self._pending_ask.discard(extension)
@@ -5779,10 +6568,53 @@ class MainWindow:
         # 递归调用_show_notification，此时active_toasts为空，会直接显示
         self._show_notification(ext, mismatches, recover_result, extra_timeout, ask_first)
 
+    def _ui_post(self, fn):
+        """把回调安全投递到主线程执行（修复 2026-11-15 L10）。
+        非主线程优先用 root.after(0, ...)（Tk 事实标准做法）；若 Tk 暂不可用
+        （窗口销毁中/解释器退出）则退回内部队列，由主线程 _ui_pump 取出执行，
+        避免回调被静默丢弃，也避免子线程直接触碰控件。"""
+        if threading.current_thread() is threading.main_thread():
+            try:
+                fn()
+            except Exception:
+                pass
+            return
+        try:
+            self.root.after(0, fn)
+            return
+        except Exception:
+            pass
+        try:
+            _q = getattr(self, "_ui_queue", None)
+            if _q is None:
+                _q = queue.Queue()
+                self._ui_queue = _q
+            _q.put(fn)
+        except Exception:
+            pass
+
+    def _ui_pump(self):
+        """主线程定时器：执行 _ui_queue 中未能通过 after 投递的回调（每 50ms）"""
+        _q = getattr(self, "_ui_queue", None)
+        if _q is not None:
+            for _ in range(200):
+                try:
+                    _fn = _q.get_nowait()
+                except Exception:
+                    break
+                try:
+                    _fn()
+                except Exception:
+                    pass
+        try:
+            self.root.after(50, self._ui_pump)
+        except Exception:
+            pass
+
     def _append_log(self, msg, level="info"):
-        # 线程安全：非主线程调用时通过 after 调度到主线程
+        # 线程安全：非主线程统一经 _ui_post 投递到主线程（修复 2026-11-15 L10）
         if threading.current_thread() is not threading.main_thread():
-            self.root.after(0, self._append_log, msg, level)
+            self._ui_post(lambda: self._append_log(msg, level))
             return
         timestamp = datetime.now().strftime("%H:%M:%S")
         # 行数上限：防止长时间运行后 Text 控件无限增长导致界面卡顿

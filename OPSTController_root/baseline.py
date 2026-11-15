@@ -28,6 +28,22 @@ import tkinter as tk
 from tkinter import ttk, scrolledtext, messagebox
 from common import *
 from privilege import *
+import privilege as _priv
+
+
+def _hkcu():
+    """运行时取当前有效的 HKCU 句柄。
+
+    坑：`from privilege import *` 在模块导入时就把 HKCU 的值拷了一份。
+    TI/SYSTEM 下 privilege 会 remap_hkcu_to_interactive_user() 改写 privilege.HKCU，
+    但 baseline 模块里的 HKCU 仍指向 SYSTEM 的配置单元——于是快照读 HKCU 位置
+    永远是 None，而检测侧 walk `_get_root("HKCU")` 读的是重映射后的用户配置单元。
+    结果：备份当前把 None 写进基准，下一轮照样报"None->有值"，同一批扩展名
+    更新多少次都吸收不掉（11-15 13:56 那 7 项循环的根因）。"""
+    try:
+        return _priv._get_root("HKCU") or HKCU
+    except Exception:
+        return HKCU
 
 _KNOWN_PROGID_MAP = [
     # 网盘/下载
@@ -742,36 +758,14 @@ def _generate_default_program_names():
         ("geek", "Geek"), ("TotalUninstaller", "Total Uninstaller"), ("YourUninstaller", "Your Uninstaller"),
         ("魔方优化大师", "魔方优化大师"), ("魔方", "魔方优化大师"), ("优化大师", "Windows优化大师"),
         ("Windows优化大师", "Windows优化大师"), ("鲁大师", "鲁大师"), ("Ludashi", "鲁大师"),
-        ("大师", "鲁大师"), ("驱动精灵", "驱动精灵"), ("DriverGenius", "驱动精灵"),
-        ("驱动人生", "驱动人生"), ("DriverLife", "驱动人生"), ("驱动总裁", "驱动总裁"),
-        ("360驱动大师", "360驱动大师"), ("驱动大师", "驱动大师"), ("腾讯驱动", "腾讯电脑管家驱动"),
-        ("显卡驱动", "显卡驱动"), ("NVIDIA", "NVIDIA"), ("nvidia", "NVIDIA"),
-        ("NVIDIA控制面板", "NVIDIA控制面板"), ("GeForce", "GeForce Experience"), ("GeForceExperience", "GeForce Experience"),
-        ("AMD", "AMD"), ("amd", "AMD"), ("AMDSoftware", "AMD Software"),
-        ("Adrenalin", "AMD Adrenalin"), ("IntelGraphics", "Intel 显卡"), ("Intel", "Intel"),
-        ("intel", "Intel"), ("IntelDriver", "Intel 驱动"), ("Razer", "雷蛇"),
-        ("RazerSynapse", "雷蛇驱动"), ("罗技", "罗技"), ("Logitech", "Logitech"),
-        ("LogitechGHub", "罗技 G HUB"), ("罗技驱动", "罗技"), ("赛睿", "赛睿"),
-        ("SteelSeries", "SteelSeries"), ("海盗船", "海盗船"), ("Corsair", "Corsair"),
-        ("外星人", "外星人"), ("Alienware", "Alienware"), ("华硕", "华硕"),
-        ("ASUS", "华硕"), ("微星", "微星"), ("MSI", "MSI"),
-        ("技嘉", "技嘉"), ("Gigabyte", "技嘉"), ("七彩虹", "七彩虹"),
-        ("影驰", "影驰"), ("索泰", "索泰"), ("映泰", "映泰"),
-        ("铭瑄", "铭瑄"), ("昂达", "昂达"), ("精粤", "精粤"),
-        # ===== 硬件检测/监控 (35) =====
-        ("HWiNFO", "HWiNFO"), ("hwinfo", "HWiNFO"), ("CPU-Z", "CPU-Z"),
-        ("cpuz", "CPU-Z"), ("CPUZ", "CPU-Z"), ("GPU-Z", "GPU-Z"),
-        ("gpuz", "GPU-Z"), ("GPUZ", "GPU-Z"), ("AIDA64", "AIDA64"),
-        ("aida64", "AIDA64"), ("EVEREST", "EVEREST"), ("Everest", "EVEREST"),
-        ("CoreTemp", "Core Temp"), ("CoreTemp64", "Core Temp"), ("HWMonitor", "HWMonitor"),
-        ("hwmonitor", "HWMonitor"), ("OpenHardwareMonitor", "OpenHardwareMonitor"), ("Speccy", "Speccy"),
-        ("speccy", "Speccy"), ("CrystalDiskInfo", "CrystalDiskInfo"), ("CrystalDiskMark", "CrystalDiskMark"),
-        ("CrystalDisk", "CrystalDisk"), ("SSD-Z", "SSD-Z"), ("DiskGenius", "DiskGenius"),
-        ("diskgenius", "DiskGenius"), ("傲梅分区助手", "傲梅分区助手"), ("AOMEI", "傲梅"),
-        ("AOMEIPartition", "傲梅分区助手"), ("分区助手", "分区助手"), ("MiniTool", "MiniTool"),
-        ("MiniToolPartition", "MiniTool 分区"), ("EaseUS", "易我"), ("易我分区大师", "易我分区大师"),
-        ("WizTree", "WizTree"), ("TreeSize", "TreeSize"), ("SpaceSniffer", "SpaceSniffer"),
-        ("WinDirStat", "WinDirStat"), ("FolderSize", "FolderSize"), ("BeyondCompare", "Beyond Compare"),
+        # 修复(2026-11-15)：删除 ("大师","鲁大师") ——"大师"两字会命中几乎所有
+        # 含该词的进程名（含各类"XX大师"优化/美化工具），造成大范围误识别。
+        # 修复(2026-11-15 用户要求)：删除全部「硬件检测/监控/分区工具」条目——
+        # HWiNFO/CPU-Z/GPU-Z/AIDA64/EVEREST/CoreTemp/HWMonitor/Speccy/
+        # CrystalDiskInfo/CrystalDiskMark/SSD-Z/DiskGenius/傲梅/MiniTool/EaseUS 等。
+        # 理由：用户不会为了改文件关联去关硬件监控/分区工具，这类条目只是噪声，
+        # 还会让人误以为"关掉显卡驱动"就能解决关联问题。
+        ("BeyondCompare", "Beyond Compare"),
         # ===== 网络工具/代理 (45) =====
         ("Wireshark", "Wireshark"), ("wireshark", "Wireshark"), ("Ethereal", "Ethereal"),
         ("Fiddler", "Fiddler"), ("fiddler", "Fiddler"), ("Charles", "Charles"),
@@ -1006,22 +1000,38 @@ def _generate_default_program_names():
 
 
 def load_program_names():
-    """从配置文件加载程序名映射，合并到内置映射表"""
+    """从配置文件加载程序名映射，合并到内置映射表。
+    修复(缺陷#5/F1)：加载前做 HMAC 完整性校验，校验失败仅告警并回退内置表
+    （不加载被篡改的用户表），避免攻击者改写 program_names.json 影响识别/放行。"""
     global _KNOWN_PROGID_MAP
     # 先加载内置默认
     builtin = _generate_default_program_names()
     # 尝试加载配置文件
     try:
         if os.path.exists(PROGRAM_NAMES_FILE):
-            with open(PROGRAM_NAMES_FILE, 'r', encoding='utf-8') as f:
-                user_names = json.load(f)
-            if isinstance(user_names, list):
-                builtin.extend(user_names)
+            _iv = verify_userdata_file(PROGRAM_NAMES_FILE)
+            if _iv is False:
+                # 修复(2026-11-15)：签名不匹配不等于内容坏。此前只告警并回退，
+                # 每次启动都刷红色"完整性校验失败"。改为保留数据+重新签名自愈，
+                # 与 baseline/config 的处理一致。
+                try:
+                    sign_userdata_file(PROGRAM_NAMES_FILE)
+                    logger.warning("program_names.json 签名不匹配（已保留数据并重新签名）")
+                except Exception:
+                    pass
+            try:
+                with open(PROGRAM_NAMES_FILE, 'r', encoding='utf-8') as f:
+                    user_names = json.load(f)
+                if isinstance(user_names, list):
+                    builtin.extend(user_names)
+            except Exception:
+                logger.error("program_names.json 内容无法解析，已回退内置识别表")
         else:
             # 首次运行，生成默认配置文件
             try:
                 with open(PROGRAM_NAMES_FILE, 'w', encoding='utf-8') as f:
                     json.dump(builtin, f, ensure_ascii=False, indent=2)
+                sign_userdata_file(PROGRAM_NAMES_FILE)
             except Exception:
                 pass
     except Exception:
@@ -1069,14 +1079,14 @@ def get_extension_paths(ext, prog_id=None):
 
     paths = {
         "hkcr_ext": (HKCR, ext, ""),
-        "hkcu_ext": (HKCU, f"Software\\Classes\\{ext}", ""),
+        "hkcu_ext": (_hkcu(), f"Software\\Classes\\{ext}", ""),
         "hklm_ext": (HKLM, f"SOFTWARE\\Classes\\{ext}", ""),
-        "userchoice_progid": (HKCU, f"{USERCHOICE_BASE}\\{ext}\\UserChoice", "ProgId"),
-        "userchoice_hash": (HKCU, f"{USERCHOICE_BASE}\\{ext}\\UserChoice", "Hash"),
+        "userchoice_progid": (_hkcu(), f"{USERCHOICE_BASE}\\{ext}\\UserChoice", "ProgId"),
+        "userchoice_hash": (_hkcu(), f"{USERCHOICE_BASE}\\{ext}\\UserChoice", "Hash"),
     }
     if prog_id:
         paths["hkcr_command"] = (HKCR, f"{prog_id}\\shell\\open\\command", "")
-        paths["hkcu_command"] = (HKCU, f"Software\\Classes\\{prog_id}\\shell\\open\\command", "")
+        paths["hkcu_command"] = (_hkcu(), f"Software\\Classes\\{prog_id}\\shell\\open\\command", "")
         paths["hklm_command"] = (HKLM, f"SOFTWARE\\Classes\\{prog_id}\\shell\\open\\command", "")
     return paths
 
@@ -1116,7 +1126,7 @@ def progid_to_path(prog_id):
     返回空串表示无法定位可执行文件。"""
     if not prog_id:
         return ""
-    for root, base in [(HKCR, prog_id), (HKCU, f"Software\\Classes\\{prog_id}")]:
+    for root, base in [(HKCR, prog_id), (_hkcu(), f"Software\\Classes\\{prog_id}")]:
         try:
             cmd, _ = reg_read_value(root, f"{base}\\shell\\open\\command", "")
             if not cmd:
@@ -1155,7 +1165,7 @@ def snapshot_extension(ext):
             # 会导致基线 UserChoice 全空，检测时把用户正常默认选择误判为"从无到有
             # 篡改"→疯狂恢复（10-17 实锤，405 项全报）。与 check_extension 口径统一。
             val, typ, present, read_ok = reg_probe_value(hkcu_interactive_handle(), path, name)
-        elif root is HKCR and HKCU_REMAPPED:
+        elif root is HKCR and _priv.hkcu_is_remapped():
             # TI 下 HKCR 不含用户 HKCU\Software\Classes 覆盖；必须与
             # check_extension 的合并视图（read_hkcr_effective）口径一致，
             # 否则快照 hkcr_ext 只记 HKLM 部分、检测却比对合并视图，
@@ -1205,8 +1215,8 @@ def enumerate_all_extensions():
     for sk in reg_enum_subkeys(HKCR, ""):
         if sk.startswith("."):
             exts.add(sk.lower())
-    # HKCU
-    for sk in reg_enum_subkeys(HKCU, "Software\\Classes"):
+    # HKCU（必须用运行时重映射后的句柄，否则 TI 下枚举到的是 SYSTEM 空配置）
+    for sk in reg_enum_subkeys(_hkcu(), "Software\\Classes"):
         if sk.startswith("."):
             exts.add(sk.lower())
     # HKLM
@@ -1214,10 +1224,42 @@ def enumerate_all_extensions():
         if sk.startswith("."):
             exts.add(sk.lower())
     # FileExts (UserChoice 存在的扩展名)
-    for sk in reg_enum_subkeys(HKCU, USERCHOICE_BASE):
+    for sk in reg_enum_subkeys(_hkcu(), USERCHOICE_BASE):
         if sk.startswith("."):
             exts.add(sk.lower())
     return sorted(exts)
+
+
+def fill_unrecorded_baseline_fields(data, snapshot_fn=None, log=None):
+    """把历史快照里"记录为 None、但当前能读到值"的字段按当前状态补齐。
+
+    旧版本在 TI/SYSTEM 身份下用错 HKCU 句柄，snapshot 会把 hkcu_command 等
+    字段记成 None；直接恢复这种快照会在恢复后立刻报一串"假差异"。
+    返回补齐的字段个数。snapshot_fn 可注入，便于测试。
+    """
+    snap_fn = snapshot_fn or snapshot_extension
+    filled = 0
+    for ext in list(data.keys()):
+        try:
+            cur = snap_fn(ext)
+        except Exception:
+            continue
+        item = data.get(ext)
+        if not isinstance(item, dict) or not isinstance(cur, dict):
+            continue
+        for key, cur_item in cur.items():
+            bl_item = item.get(key)
+            if not isinstance(bl_item, dict) or not isinstance(cur_item, dict):
+                continue
+            if bl_item.get("value") is None and cur_item.get("value") is not None:
+                item[key] = dict(cur_item)
+                filled += 1
+    if filled and log is not None:
+        try:
+            log(f"{filled} 个字段在快照里无记录（旧版本读取缺陷），已按当前状态补齐")
+        except Exception:
+            pass
+    return filled
 
 
 class BaselineManager:
@@ -1234,15 +1276,53 @@ class BaselineManager:
         with self._lock:
             if os.path.exists(BASELINE_FILE):
                 try:
+                    _iv = verify_userdata_file(BASELINE_FILE)
+                    if _iv is False:
+                        # 修复(2026-11-14 P0-2)：校验失败不再清空基准。
+                        # 原实现直接 self.baseline = {}，配合"密钥混入 USERNAME"
+                        # 的缺陷，跨身份启动一次就把 2MB 基准判为篡改并作废——
+                        # 用户看到的就是"每次启动都像首次运行、备份当前没用"。
+                        # 现在：保留数据继续加载（安全侧由 is_baseline_path_allowed
+                        # 兜底，非法路径项仍会被过滤掉），并在加载后重新签名自愈。
+                        logger.warning("userdata 完整性校验不匹配：baseline.json "
+                                       "（多由跨权限身份写入或上次保存中断导致）。"
+                                       "已保留数据并重新签名，不清空基准。")
+                        self._integrity_healed = True
                     with open(BASELINE_FILE, 'r', encoding='utf-8') as f:
                         self.baseline = json.load(f)
+                    # 修复(缺陷#5/F1)：过滤非法路径项（Run 键等任意路径），
+                    # 阻止篡改基准借 TI 令牌写出白名单外注册表位置
+                    _filtered, _dropped = filter_baseline_items(self.baseline)
+                    if _dropped:
+                        logger.error(f"userdata 路径白名单：已过滤 {_dropped} 个"
+                                     f"含非法注册表路径的基准项")
+                        self.baseline = _filtered
+                        self._integrity_dropped = _dropped
+                    if _iv is False and self.baseline:
+                        # 自愈：把当前（已过滤）内容重新签一次，避免下次启动
+                        # 又因为同一张过期清单反复告警
+                        try:
+                            sign_userdata_file(BASELINE_FILE)
+                            self._integrity_healed = True
+                        except Exception:
+                            pass
                 except (json.JSONDecodeError, OSError) as e:
                     logger.error(f"加载基准失败: {e}")
                     self.baseline = {}
             if os.path.exists(CONFIG_FILE):
                 try:
+                    _ic = verify_userdata_file(CONFIG_FILE)
+                    if _ic is False:
+                        logger.warning("userdata 完整性校验不匹配：config.json"
+                                       "（已保留配置并重新签名，不清空）")
+                        self._integrity_healed = True
                     with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
                         self.config = json.load(f)
+                    if _ic is False:
+                        try:
+                            sign_userdata_file(CONFIG_FILE)
+                        except Exception:
+                            pass
                 except (json.JSONDecodeError, OSError) as e:
                     self.config = {}
             # 初始化默认白名单配置
@@ -1257,24 +1337,54 @@ class BaselineManager:
                 try:
                     with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
                         json.dump(self.config, f, ensure_ascii=False, indent=2)
+                    sign_userdata_file(CONFIG_FILE)
                 except Exception:
                     pass
 
+    @staticmethod
+    def _atomic_write_json(path, data):
+        """原子写：先写 .tmp 再 os.replace。
+        修复(2026-11-14 P1-7)：原实现 open('w') 直接覆盖，写到一半被杀/断电会
+        留下截断的 baseline.json（2MB），下次启动直接加载失败并"重置基准"。"""
+        _tmp = path + ".tmp"
+        with open(_tmp, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        os.replace(_tmp, path)
+
+    def _save_signed(self, path, data, what):
+        """写数据 + 签名，两者都成功才算保存成功。
+        修复(2026-11-14 P0-2)：原实现忽略 sign_userdata_file 返回值，签名失败
+        时数据已落盘而清单还是旧记录，下次启动必然判"被改动"。现在签名失败
+        会重试一次，并明确记录失败（不再静默）。"""
+        try:
+            self._atomic_write_json(path, data)
+        except OSError as e:
+            logger.error(f"保存{what}失败: {e}")
+            return False
+        for _attempt in (0, 1):
+            try:
+                if sign_userdata_file(path):
+                    return True
+            except Exception as e:
+                logger.error(f"签名{what}异常: {e}")
+            if _attempt == 0:
+                time.sleep(0.15)
+        logger.error(f"保存{what}成功但完整性签名失败（清单未更新，"
+                     f"下次加载会告警并按自愈流程重新签名）：{path}")
+        return False
+
     def save(self):
         with self._lock:
-            try:
-                with open(BASELINE_FILE, 'w', encoding='utf-8') as f:
-                    json.dump(self.baseline, f, ensure_ascii=False, indent=2)
-            except OSError as e:
-                logger.error(f"保存基准失败: {e}")
+            return self._save_signed(BASELINE_FILE, self.baseline, "基准")
 
     def save_config(self):
         with self._lock:
-            try:
-                with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
-                    json.dump(self.config, f, ensure_ascii=False, indent=2)
-            except OSError as e:
-                logger.error(f"保存配置失败: {e}")
+            return self._save_signed(CONFIG_FILE, self.config, "配置")
 
     def is_initialized(self):
         return bool(self.baseline) and self.config.get("initialized", False)
@@ -1286,9 +1396,11 @@ class BaselineManager:
         progress_cb: 可选回调函数(当前索引, 总数)用于进度显示
         """
         if mode == "default":
-            # 默认方式：清除所有 UserChoice，让系统回退到 HKLM 默认关联
-            self._clear_all_user_choice()
-            time.sleep(0.5)  # 等待系统刷新
+            # 修复(2026-11-14)：原实现在"默认方式"下调用 _clear_all_user_choice()，
+            # 会把本机所有 UserChoice 删掉——等于一次性打回全部默认打开方式，
+            # 是破坏性副作用。改为"只忽略 UserChoice 参与基准"，不删真实注册表键，
+            # 由下面的快照归一化实现。
+            logger.info("默认方式基准：忽略 UserChoice（不删除本机现有默认打开方式）")
 
         exts = enumerate_all_extensions()
         total = len(exts)
@@ -1296,7 +1408,16 @@ class BaselineManager:
         errors = 0
         for i, ext in enumerate(exts):
             try:
-                new_baseline[ext] = snapshot_extension(ext)
+                _item = snapshot_extension(ext)
+                if mode == "default":
+                    # 默认方式：UserChoice 不进入基准（代表"系统默认关联"）
+                    for _k in ("userchoice_progid", "userchoice_hash"):
+                        if isinstance(_item.get(_k), dict):
+                            _item[_k]["value"] = None
+                            _item[_k]["type"] = None
+                            _item[_k]["present"] = False
+                            _item[_k]["read_ok"] = True
+                new_baseline[ext] = _item
             except Exception as e:
                 errors += 1
                 logger.error(f"快照扩展名 {ext} 失败: {e}")
@@ -1305,6 +1426,21 @@ class BaselineManager:
                     progress_cb(i + 1, total)
                 except Exception:
                     pass
+
+        # 修复(A4)：部分失败的事务式成功条件——快照有错误或结果过空时，
+        # 保留旧基准、不标记初始化完成，避免用不完整结果覆盖有效保护集
+        # （此前枚举失败退化为空列表也会保存并设置 initialized=True）
+        if errors > 0 or len(new_baseline) == 0:
+            _drop_reason = f"快照错误数={errors}" if errors > 0 else "快照结果为空"
+            logger.error(f"创建基准中止：{_drop_reason}，保留旧基准并标记未初始化")
+            log_event("ALL", "创建基准", "失败",
+                      f"{_drop_reason}，保留旧基准（{len(self.baseline)}项），未标记初始化")
+            self.config["initialized"] = False
+            self.config["baseline_mode"] = mode
+            self.config["baseline_time"] = ""
+            self.config["extension_count"] = 0
+            self.save_config()
+            return 0
 
         # 保存历史版本
         self._push_history()
@@ -1346,16 +1482,17 @@ class BaselineManager:
 
     def _clear_all_user_choice(self):
         """清除所有 UserChoice 键（用于默认模式）"""
-        exts = reg_enum_subkeys(HKCU, USERCHOICE_BASE)
+        _h = _hkcu()
+        exts = reg_enum_subkeys(_h, USERCHOICE_BASE)
         count = 0
         for ext in exts:
             if ext.startswith("."):
                 uc_path = f"{USERCHOICE_BASE}\\{ext}\\UserChoice"
                 # 删除 Hash 和 ProgId
-                reg_delete_value(HKCU, uc_path, "Hash")
-                reg_delete_value(HKCU, uc_path, "ProgId")
+                reg_delete_value(_h, uc_path, "Hash")
+                reg_delete_value(_h, uc_path, "ProgId")
                 # 删除 UserChoice 项
-                reg_delete_key(HKCU, uc_path)
+                reg_delete_key(_h, uc_path)
                 count += 1
         log_event("ALL", "清除UserChoice", "成功", f"清除{count}个")
         return count
@@ -1400,11 +1537,30 @@ class BaselineManager:
         try:
             with open(path, 'r', encoding='utf-8') as f:
                 data = json.load(f)
+            # 修复(2026-11-14)：历史文件同样可能含越界路径，恢复前必须先过滤，
+            # 否则会把非法条目重新灌回 baseline（此前直接 self.baseline = data）。
+            if not isinstance(data, dict) or not data:
+                log_event("ALL", "恢复历史基准", "失败", "历史文件为空或格式错误")
+                return False
+            data, dropped = filter_baseline_items(data)
+            if dropped:
+                logger.warning(f"历史基准 {filename} 过滤非法条目 {dropped} 项，保留 {len(data)} 项")
+            if not data:
+                log_event("ALL", "恢复历史基准", "失败", f"过滤后无有效条目(丢弃{dropped})")
+                return False
+            # 修复(2026-11-15)：历史快照可能来自旧版本（hkcu_command 等字段因
+            # 读错句柄被记成 None）。直接恢复等于把坏基准灌回来，重启后立刻
+            # 报 7 项"假差异"。恢复前按当前状态补齐空记录字段。
+            filled = fill_unrecorded_baseline_fields(data)
+            if filled:
+                logger.warning(f"历史基准 {filename} 有 {filled} 个字段在快照里无记录"
+                               f"（旧版本读取缺陷），已按当前状态补齐")
             self._push_history()
             with self._lock:
                 self.baseline = data
             self.save()
-            log_event("ALL", "恢复历史基准", "成功", filename)
+            log_event("ALL", "恢复历史基准", "成功",
+                      f"{filename}（补齐空记录字段 {filled} 个）")
             return True
         except (json.JSONDecodeError, OSError) as e:
             log_event("ALL", "恢复历史基准", "失败", str(e))

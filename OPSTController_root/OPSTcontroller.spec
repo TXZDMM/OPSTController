@@ -24,7 +24,10 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=['ssl', 'hashlib', 'hmac', 'secrets', 'socket', 'sqlite3'],
+    # 修复(2026-10-17 构建验证)：原 excludes 含 hashlib/hmac/secrets，
+    # 但 #5 修复后 common.py 用 hmac/hashlib 做 userdata 完整性签名——
+    # 排除将导致 exe 启动即 ImportError 崩溃。改为仅排除源码未引用的模块。
+    excludes=['ssl', 'socket', 'sqlite3', 'secrets'],
     noarchive=False,
     optimize=0,
 )

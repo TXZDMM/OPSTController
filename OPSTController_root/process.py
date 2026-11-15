@@ -28,6 +28,7 @@ import tkinter as tk
 from tkinter import ttk, scrolledtext, messagebox
 from common import *
 from privilege import *
+import privilege as _priv  # 修复(2026-11-15)：HKCU 重映射状态动态读取
 from baseline import *
 
 def _detect_running_relation_changers():
@@ -127,39 +128,69 @@ class ProcessEnforcer:
         self._strike_level = "gentle"
         self._blacklist_file = blacklist_file
         self._history_file = history_file or (blacklist_file.replace(".json", "_history.json") if blacklist_file else None)
-        # 加载黑名单
+        # 进程处置默认为关闭：普通监控只检测并记录，只有设置中明确勾选后
+        # 后台才执行降权/冻结/自动强终止。用户手动确认的单次操作另行处理。
+        self._automatic_actions = False
+        # 修复(2026-11-15 I2)：白名单程序此前只在 UI 层决定"是否自动放行弹窗"，
+        # 进程处置链路（find_suspects/enforce）完全不知道白名单，开启后台自动
+        # 处置后用户显式信任的程序仍可能被降权/冻结/终止。此处纳入同一白名单，
+        # 由 UI 在创建实例时与设置保存后同步。
+        self._whitelist = set()
+        # 加载黑名单（修复⑤/缺陷#5：加载前 HMAC 完整性校验，失败告警并重置）
         if blacklist_file and os.path.exists(blacklist_file):
             try:
-                with open(blacklist_file, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-                    if isinstance(data, dict):
-                        self._blacklist = set(data.get("blacklist", []))
-                        self._redlist = set(data.get("redlist", []))
-                    else:
-                        self._blacklist = set(data)
+                _iv = verify_userdata_file(blacklist_file)
+                if _iv is False:
+                    logger.error("userdata 完整性校验失败：黑名单文件被改动，已重置黑名单")
+                else:
+                    with open(blacklist_file, 'r', encoding='utf-8') as f:
+                        data = json.load(f)
+                        if isinstance(data, dict):
+                            self._blacklist = set(data.get("blacklist", []))
+                            self._redlist = set(data.get("redlist", []))
+                        else:
+                            self._blacklist = set(data)
             except Exception:
                 pass
-        # 加载历史
+        # 加载历史（修复⑤b：历史与嫌疑计数同文件持久化，支持旧格式平级 dict）
         if self._history_file and os.path.exists(self._history_file):
             try:
-                with open(self._history_file, 'r', encoding='utf-8') as f:
-                    self._blacklist_history = json.load(f)
+                _ih = verify_userdata_file(self._history_file)
+                if _ih is False:
+                    logger.error("userdata 完整性校验失败：黑名单历史文件被改动，已重置")
+                else:
+                    with open(self._history_file, 'r', encoding='utf-8') as f:
+                        data = json.load(f)
+                    if isinstance(data, dict) and "history" in data and isinstance(data.get("history"), dict):
+                        # 新格式：{"history": {...}, "suspect_count": {...}}
+                        self._blacklist_history = data["history"]
+                        _sc = data.get("suspect_count")
+                        if isinstance(_sc, dict):
+                            self._suspect_count = _sc
+                    elif isinstance(data, dict):
+                        # 旧格式：{path: count} 平级 dict
+                        self._blacklist_history = data
             except Exception:
                 pass
 
     def _save(self):
-        """保存黑名单+红名单+历史"""
+        """保存黑名单+红名单+历史+嫌疑计数（修复⑤b：嫌疑计数跨会话保留，
+        否则重启后红名单判定从零开始，已连续关联篡改的进程可再次触发升级打击）"""
         if self._blacklist_file:
             try:
                 with open(self._blacklist_file, 'w', encoding='utf-8') as f:
                     json.dump({"blacklist": list(self._blacklist),
                                "redlist": list(self._redlist)}, f, ensure_ascii=False, indent=2)
+                sign_userdata_file(self._blacklist_file)
             except Exception:
                 pass
         if self._history_file:
             try:
                 with open(self._history_file, 'w', encoding='utf-8') as f:
-                    json.dump(self._blacklist_history, f, ensure_ascii=False, indent=2)
+                    json.dump({"history": self._blacklist_history,
+                               "suspect_count": self._suspect_count},
+                              f, ensure_ascii=False, indent=2)
+                sign_userdata_file(self._history_file)
             except Exception:
                 pass
 
@@ -262,25 +293,88 @@ class ProcessEnforcer:
 
     def _progid_command_exe(self, progid):
         """读注册表 HKCR\\<progid>\\shell\\open\\command 默认值，提取 exe 路径规范化返回。
-        读不到返回 None（精确匹配不到时，交由用户在 UI 手动确认，不再关键词子串猜测）。"""
+        读不到返回 None（精确匹配不到时，交由用户在 UI 手动确认，不再关键词子串猜测）。
+        修复(⑤c)：TI 下裸 HKEY_CLASSES_ROOT 不含用户 HKCU\\Software\\Classes 覆盖，
+        动态/用户级 ProgId 会读不到 → 改用 read_hkcr_effective 合并视图。"""
         if not progid:
             return None
         try:
-            import winreg
             sub = rf"{progid}\shell\open\command"
-            try:
-                key = winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, sub)
+            if _priv.hkcu_is_remapped():
+                # 合并视图：HKLM + HKCR(系统) + 用户 HKCU\Software\Classes
+                cmd, _ = read_hkcr_effective(sub, "")
+            else:
+                import winreg
                 try:
-                    cmd, _ = winreg.QueryValueEx(key, "")
-                finally:
-                    winreg.CloseKey(key)
-                exe = self._extract_exe_from_command(cmd)
-                if exe:
-                    return self._normalize_path(exe)
-            except OSError:
-                return None
+                    key = winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, sub)
+                    try:
+                        cmd, _ = winreg.QueryValueEx(key, "")
+                    finally:
+                        winreg.CloseKey(key)
+                except OSError:
+                    return None
+            exe = self._extract_exe_from_command(cmd)
+            if exe:
+                return self._normalize_path(exe)
+            return None
         except Exception:
             return None
+
+    @staticmethod
+    def _is_system_path(path):
+        """判断进程是否位于系统目录（C:\\Windows\\...）。
+        修复(缺陷#7)：仅按 ProgId 关联匹配时，若进程落在系统目录，极可能是
+        攻击者把 command 指向良性系统程序（notepad/paint 等）的嫁祸——不标记嫌疑，
+        避免打击无辜进程。黑名单命中不受此限制（用户显式确认过）。"""
+        if not path:
+            return False
+        try:
+            sysroot = os.environ.get("SystemRoot", r"C:\Windows")
+            p = os.path.normcase(os.path.normpath(path))
+            return p.startswith(os.path.normcase(sysroot) + os.sep)
+        except Exception:
+            return False
+
+    def set_whitelist(self, items):
+        """同步用户白名单程序（修复 2026-11-15 I2）。
+        接受进程名（chrome.exe）、不带后缀的 stem（chrome）或完整路径；
+        统一小写、去引号、取 basename 归一后存入集合，供 find_suspects 豁免。"""
+        try:
+            norm = set()
+            for it in (items or []):
+                s = str(it or "").strip().strip('"').strip()
+                if not s:
+                    continue
+                low = s.lower()
+                norm.add(low)
+                base = os.path.basename(low.replace("/", "\\"))
+                if base:
+                    norm.add(base)
+                    if "." in base:
+                        norm.add(base.rsplit(".", 1)[0])
+            self._whitelist = norm
+        except Exception as e:
+            logger.error(f"同步白名单失败: {e}")
+
+    def _is_whitelisted(self, name, path):
+        """判断进程是否命中用户白名单（调用方须先判黑名单，黑名单优先）"""
+        try:
+            if not self._whitelist:
+                return False
+            name_low = str(name or "").lower()
+            if name_low and name_low in self._whitelist:
+                return True
+            path_low = str(path or "").lower()
+            if path_low:
+                if path_low in self._whitelist:
+                    return True
+                base = os.path.basename(path_low.replace("/", "\\"))
+                if base and (base in self._whitelist
+                             or (("." in base) and base.rsplit(".", 1)[0] in self._whitelist)):
+                    return True
+            return False
+        except Exception:
+            return False
 
     def find_suspects(self, progid=None):
         """找出嫌疑进程：
@@ -289,6 +383,7 @@ class ProcessEnforcer:
            规范化（大小写/斜杠归一）后与进程路径精确比对；进程名一致也算匹配。
         更改1：去掉原关键词子串猜测（_progid_to_keywords 的 kw in path 子串匹配
         会误伤 Photos 类无关进程）。精确匹配不到则不标记嫌疑，由用户在 UI 手动确认。
+        修复(缺陷#7)：ProgId 匹配的嫌疑若位于系统目录视为嫁祸，跳过。
         返回 [(pid, name, path, reason), ...]
         """
         suspects = []
@@ -303,12 +398,27 @@ class ProcessEnforcer:
             if path in self._blacklist or name_lower in self._blacklist:
                 suspects.append((pid, name, path, "黑名单"))
                 continue
+            # 修复(2026-11-15 I2)：用户白名单程序不标嫌疑（黑名单优先，上面已判）
+            if self._is_whitelisted(name, path):
+                continue
             # 精确匹配：进程路径 == ProgId command exe 路径，或进程文件名一致
             if target_exe:
                 norm_proc = self._normalize_path(path)
                 if norm_proc == target_exe:
+                    # 修复(缺陷#7)：系统目录内的精确匹配同样可能是嫁祸
+                    # （command 被指向 notepad.exe 时 path==command exe）
+                    if self._is_system_path(path):
+                        log_event("PROCESS", "嫌疑", "跳过",
+                                  f"{name}({path}) 位于系统目录，疑似嫁祸，不标记")
+                        continue
                     suspects.append((pid, name, path, "ProgId精确匹配"))
                 elif target_name and name_lower == target_name:
+                    # 修复(缺陷#7)：仅按进程名匹配 + 系统目录 → 嫁祸（如 command 指向
+                    # C:\\Windows\\System32\\notepad.exe），不标记
+                    if self._is_system_path(path):
+                        log_event("PROCESS", "嫌疑", "跳过",
+                                  f"{name}({path}) 系统目录进程名匹配，疑似嫁祸，不标记")
+                        continue
                     suspects.append((pid, name, path, "ProgId进程名匹配"))
         return suspects
 
@@ -321,6 +431,11 @@ class ProcessEnforcer:
         if not path:
             return False, False
         self._suspect_count[path] = self._suspect_count.get(path, 0) + 1
+        # 修复(⑤b)：计数变更即持久化（跨会话保留，重启后红名单判定不归零）
+        try:
+            self._save()
+        except Exception:
+            pass
         is_red = False
         # 红名单：用户手动加入黑名单的进程，关联篡改达 5 次以上 → 标记红名单
         if (path in self._blacklist
@@ -334,6 +449,13 @@ class ProcessEnforcer:
     def lower_priority(self, pid):
         try:
             kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+            # 修复(B5)：补齐 ctypes 签名（64位下缺省 c_int 会截断句柄/布尔返回）
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.SetPriorityClass.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+            kernel32.SetPriorityClass.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.restype = wintypes.BOOL
             hproc = kernel32.OpenProcess(0x0200, False, pid)
             if hproc:
                 kernel32.SetPriorityClass(hproc, 0x00000040)
@@ -347,6 +469,12 @@ class ProcessEnforcer:
         try:
             kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
             ntdll = ctypes.WinDLL('ntdll', use_last_error=True)
+            # 修复(B5)：补齐签名（NtSuspendProcess 句柄必须按 64 位指针传参）
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            ntdll.NtSuspendProcess.argtypes = [ctypes.c_void_p]
+            ntdll.NtSuspendProcess.restype = ctypes.c_long
             hproc = kernel32.OpenProcess(0x0002, False, pid)
             if hproc:
                 ntdll.NtSuspendProcess(hproc)
@@ -357,13 +485,23 @@ class ProcessEnforcer:
         return False
 
     def terminate_process(self, pid):
+        """强终止进程；修复(B4)：不只检查 TerminateProcess 返回值，
+        实际验证进程已退出（0.2s 后再查存活），避免"调用成功但进程仍在"。"""
         try:
             kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+            # 修复(B5)：补齐签名
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.TerminateProcess.argtypes = [ctypes.c_void_p, wintypes.UINT]
+            kernel32.TerminateProcess.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
             hproc = kernel32.OpenProcess(0x0001, False, pid)
             if hproc:
                 kernel32.TerminateProcess(hproc, 1)
                 kernel32.CloseHandle(hproc)
-                return True
+                # 修复(B4)：等待并确认进程真的退出
+                time.sleep(0.2)
+                return not self._is_process_alive(pid)
         except Exception:
             pass
         return False
@@ -407,9 +545,15 @@ class ProcessEnforcer:
         return False, "全部失败"
 
     def _is_process_alive(self, pid):
-        """检查进程是否还在运行（用WaitForSingleObject判断，OpenProcess对已终止进程也会成功）"""
+        """检查进程是否还在运行（用WaitForSingleObject判断，OpenProcess对已终止进程也会成功）。
+        修复(B5)：补齐签名避免句柄/返回被 32 位截断。"""
         try:
             kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+            kernel32.WaitForSingleObject.restype = wintypes.DWORD
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
             hproc = kernel32.OpenProcess(0x1000, False, pid)  # SYNCHRONIZE
             if hproc:
                 # WAIT_OBJECT_0=0 表示进程已终止，WAIT_TIMEOUT=258 表示仍在运行
@@ -420,6 +564,40 @@ class ProcessEnforcer:
             pass
         return False
 
+    @staticmethod
+    def _verify_pid_path(pid, expected_path):
+        """打击前重验：PID 当前是否仍指向 expected_path。
+        修复(B6)：进程快照与打击动作之间 PID 可能被复用——先杀旧进程、攻击者再
+        启动同名进程并复用 PID 时，按 PID 打击会误伤新进程。PID 已退出返回 False
+        （跳过打击）；查询失败保守放行（True）。"""
+        if not expected_path:
+            return True
+        try:
+            kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.QueryFullProcessImageNameW.argtypes = [
+                ctypes.c_void_p, wintypes.DWORD, ctypes.c_wchar_p,
+                ctypes.POINTER(wintypes.DWORD)]
+            kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            # PROCESS_QUERY_LIMITED_INFORMATION
+            hproc = kernel32.OpenProcess(0x1000, False, pid)
+            if not hproc:
+                return False  # 进程已退出/不可访问 → 不打击
+            try:
+                buf = ctypes.create_unicode_buffer(1024)
+                size = wintypes.DWORD(1024)
+                if kernel32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(size)):
+                    cur = buf.value
+                    return (ProcessEnforcer._normalize_path(cur)
+                            == ProcessEnforcer._normalize_path(expected_path))
+                return True  # 查询失败（权限等）→ 保守放行
+            finally:
+                kernel32.CloseHandle(hproc)
+        except Exception:
+            return True
+
     def hunt_blacklisted_processes(self, auto_terminate=None):
         """猎杀黑名单进程。
         更改1：强杀仅用户手动确认后执行。auto_terminate=None 时按 _strike_level 决定：
@@ -428,7 +606,8 @@ class ProcessEnforcer:
           - strict：找到即多方式强终止（保持原行为）。
         返回 [(name, terminated, method, is_redlist), ...]"""
         if auto_terminate is None:
-            auto_terminate = (self._strike_level == "strict")
+            auto_terminate = (self._automatic_actions
+                              and self._strike_level == "strict")
         results = []
         procs = self.enumerate_processes()
         for pid, name, path, _ in procs:
@@ -451,9 +630,12 @@ class ProcessEnforcer:
             # 严格档：多方式强终止
             terminated, method = self.terminate_with_extreme_prejudice(pid, name)
             if terminated:
-                # 终止成功，从当前黑名单移除（进程已结束），历史保留
-                self._blacklist.discard(path)
-                self._blacklist.discard(name_lower)
+                # 修复(2026-11-15 D7)：原实现终止成功即把该进程从黑名单移除，
+                # 用户显式拉黑的条目被"消费"掉，同名/同路径程序下次启动不再受管，
+                # 而历史里也没有任何"已处置"的持久标记。现保留黑名单条目（处置
+                # 是幂等的：进程已结束就不会再次命中），只补一条历史记录。
+                self._blacklist_history[path or name_lower] = (
+                    self._blacklist_history.get(path or name_lower, 0) + 1)
                 self._save()
             results.append((name, terminated, method, is_red))
         return results
@@ -462,6 +644,12 @@ class ProcessEnforcer:
         """对嫌疑进程执行打击。action: lower/suspend/terminate/untrusted/freeze
         untrusted=降为Untrusted完整性, freeze=NtSuspendProcess全冻结
         返回 处理的进程列表"""
+        if not self._automatic_actions:
+            # 保留嫌疑对象检测与调用方审计日志，但不改变其他进程状态。
+            return [(name, "仅记录", True,
+                     f"{reason}; 自动进程处置未在设置中启用")
+                    for _pid, name, _path, reason in self.find_suspects(progid)]
+
         # 先猎杀黑名单进程
         hunt_results = self.hunt_blacklisted_processes()
         results = [(n, "强终止", ok, f"{m}{'[红名单]' if red else ''}")
@@ -472,6 +660,10 @@ class ProcessEnforcer:
             if name.lower() in ("system", "registry", "smss.exe", "csrss.exe",
                                 "wininit.exe", "services.exe", "lsass.exe",
                                 "svchost.exe", "explorer.exe"):
+                continue
+            # 修复(B6)：打击前重验 PID 仍指向快照时的路径（防 PID 复用误伤新进程）
+            if not self._verify_pid_path(pid, path):
+                results.append((name, "跳过", False, f"{reason}(PID已变化或进程已退出)"))
                 continue
             newly_blacklisted, is_red = self.record_suspect(path)
             # #1 进程打击默认降级：非黑名单进程（仅ProgId关联/可疑）的高强度

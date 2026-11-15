@@ -34,7 +34,37 @@ from engine import *
 from ui.dialogs import *
 from ui.main_window import *
 
+def _enable_dpi_awareness():
+    """启用 DPI 感知（修复 2026-11-15）。
+    全项目此前没有任何 DPI 声明：125%/150% 缩放下由系统对整窗位图拉伸，
+    表现为全界面发虚，且 Tk 仍按 96 DPI 计算布局、固定像素窗口更容易
+    把底部按钮裁出屏幕。优先 Per-Monitor-V2，依次回退，失败不影响启动。"""
+    try:
+        import ctypes
+    except Exception:
+        return
+    # Windows 10 1703+：PerMonitorV2（-4）
+    try:
+        if ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            return
+    except Exception:
+        pass
+    # Windows 8.1+：PROCESS_PER_MONITOR_DPI_AWARE
+    try:
+        if ctypes.windll.shcore.SetProcessDpiAwareness(2) == 0:
+            return
+    except Exception:
+        pass
+    # Vista+：system DPI aware
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
 def main():
+    # 必须在任何 Tk 窗口创建之前调用
+    _enable_dpi_awareness()
     # -m/--minimized/--background：开机自启动后台启动（隐藏窗口，不出现任务栏）。
     # 须在提权分支之前检测，通过环境变量 OPST_MINIMIZED 让 NSudo 子进程(TI实例)同样后台。
     _start_minimized = (("-m" in sys.argv) or ("--minimized" in sys.argv)
@@ -191,128 +221,13 @@ def main():
                 pass
             _final_exit(1)
 
-    # 处理 --stop 命令：向运行中的实例发送退出信号。
-    # 自我保护实例（TI/SYSTEM + Deny ACL）无法被普通令牌终止：
-    # 信号（命名事件跨会话不可见）与 taskkill 均失败时，
-    # 自动经 runas 提升到管理员执行 --stop-admin 强杀（SeDebug+TerminateProcess）。
-    if "--stop-admin" in sys.argv:
-        _killed = _force_kill_all_opst()
-        print(f"--stop-admin: 已终止 {_killed} 个 OPSTcontroller 进程")
-        time.sleep(2)
-        # 同样清理 _MEI 残留并跳过 bootloader 清理（防弹窗）
-        try:
-            time.sleep(3)
-            _cur_mei = os.path.normcase(getattr(sys, '_MEIPASS', '') or '')
-            for _d in glob.glob(os.path.join(tempfile.gettempdir(), "_MEI*")):
-                try:
-                    if _cur_mei and os.path.normcase(os.path.abspath(_d)) == _cur_mei:
-                        continue
-                    shutil.rmtree(_d, ignore_errors=True)
-                except Exception:
-                    pass
-        except Exception:
-            pass
-        _final_exit(0)
+    # --stop 只发送协作式退出事件，不执行 taskkill、TerminateProcess 或提权兜底。
     if "--stop" in sys.argv or "/stop" in sys.argv:
-        signaled = signal_exit()
-        if signaled:
-            print("已向 OPSTcontroller 发送退出信号，等待进程退出...")
-            # 等待最多5秒确认进程退出
-            import subprocess
-            for _ in range(10):
-                time.sleep(0.5)
-                r = _run(['tasklist', '/FI', 'IMAGENAME eq OPSTcontroller.exe'],
-                                   capture_output=True, text=True)
-                if 'OPSTcontroller.exe' not in r.stdout:
-                    print("OPSTcontroller 已成功退出。")
-                    sys.exit(0)
-            # 进程仍在运行，尝试 taskkill
-            print("信号方式未生效，尝试强制终止...")
-            _kill_opst_except_self()
-            time.sleep(1)
-            print("已发送强制终止命令。")
+        if signal_exit():
+            print("已发送协作式退出信号；若实例未响应，请在其界面中正常退出。")
         else:
-            print("未找到运行中的 OPSTcontroller 实例（命名事件不存在）。")
-            # 尝试 taskkill 兜底
-            import subprocess
-            r = _run(['tasklist', '/FI', 'IMAGENAME eq OPSTcontroller.exe'],
-                               capture_output=True, text=True)
-            if 'OPSTcontroller.exe' in r.stdout:
-                print("检测到进程，尝试强制终止...")
-                _kill_opst_except_self()
-                print("已发送强制终止命令。")
-        # 信号/taskkill 可能对自我保护实例无效：若进程仍在，
-        # 提升到管理员执行 --stop-admin 强杀
-        try:
-            time.sleep(2)
-            r = _run(['tasklist', '/FI', 'IMAGENAME eq OPSTcontroller.exe'],
-                               capture_output=True, text=True)
-            if 'OPSTcontroller.exe' in r.stdout:
-                print("自我保护实例仍存活，提升管理员权限强制终止...")
-                if is_admin():
-                    _killed = _force_kill_all_opst()
-                    print(f"已终止 {_killed} 个进程")
-                else:
-                    try:
-                        # UAC 完全关闭环境下 ShellExecuteW(runas) 静默失败，
-                        # 改用 PowerShell -Verb RunAs 提权启动 --stop-admin
-                        # （与已验证有效的 kill_admin 机制一致）。
-                        import subprocess as _sp
-                        _sp.Popen([
-                            "powershell", "-NoProfile", "-WindowStyle", "Hidden",
-                            "-Command",
-                            f"Start-Process -Verb RunAs -Wait -WindowStyle Hidden "
-                            f"-FilePath '{sys.executable}' -ArgumentList '--stop-admin'"
-                        ])
-                        print("已请求管理员权限执行 --stop-admin（PowerShell RunAs）")
-                    except Exception as e:
-                        print(f"提权请求失败: {e}")
-        except Exception:
-            pass
-        # 短暂等待，让安全软件完成对 _MEI 解压文件的扫描，
-        # 避免 PyInstaller 退出清理时文件被锁定导致"Failed to remove temporary directory"弹窗
-        try:
-            time.sleep(5)
-        except Exception:
-            pass
-        # 尽力清理非空 _MEI 残留（忽略失败：被安全软件锁住时放弃）
-        try:
-            _cur_mei = os.path.normcase(getattr(sys, '_MEIPASS', '') or '')
-            _roots = []
-            for _k in ("TEMP", "TMP"):
-                _v = os.environ.get(_k)
-                if _v and _v not in _roots:
-                    _roots.append(_v)
-            _td = tempfile.gettempdir()
-            if _td not in _roots:
-                _roots.append(_td)
-            _sysroot = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "Temp")
-            if _sysroot not in _roots:
-                _roots.append(_sysroot)
-            try:
-                for _p in glob.glob(os.path.join(r"C:\Users", "*", "AppData", "Local", "Temp")):
-                    if _p not in _roots:
-                        _roots.append(_p)
-            except Exception:
-                pass
-            _seen = set()
-            for _r in _roots:
-                for _d in glob.glob(os.path.join(_r, "_MEI*")):
-                    _ap = os.path.normcase(os.path.abspath(_d))
-                    if _ap in _seen:
-                        continue
-                    _seen.add(_ap)
-                    try:
-                        if _cur_mei and _ap == _cur_mei:
-                            continue
-                        shutil.rmtree(_d, ignore_errors=True)
-                    except Exception:
-                        pass
-        except Exception:
-            pass
-        # os._exit 跳过 PyInstaller bootloader 退出清理，
-        # 彻底消除安全软件锁文件导致的"Failed to remove temporary directory"弹窗
-        _final_exit(0)
+            print("未找到可发送退出信号的运行实例。")
+        return
 
     # 单实例检测（--restart参数时跳过）
     is_restart = "--restart" in sys.argv
@@ -322,6 +237,13 @@ def main():
         if result is not None:
             return  # 已激活已有实例，退出
         # 找不到已有窗口（可能残留互斥体），继续正常启动
+        # 修复(2026-11-15)：权限不足导致互斥体/事件打不开时也要留痕，
+        # 否则"两个实例同时跑、互相抢锁"在日志里完全看不到。
+        try:
+            log_event("SYSTEM", "单实例", "未激活",
+                      "检测到已有实例但无法激活其窗口（权限不足或窗口已隐藏），本次继续启动")
+        except Exception:
+            pass
 
     # 严格重写：启动入口只负责权限检查与重启分流，不再混入伪提权
     default_perm = "t"
@@ -365,60 +287,83 @@ def main():
         log_event("SYSTEM", "提权", "已提权", "当前进程真实权限: " + actual_status + "，完整性: " + actual_integrity)
     else:
         if not is_admin():
-            kernel32.CloseHandle(mutex)
-            run_as_admin()
-            _final_exit(0)
-
-        allowed_modes = {"t", "system", "administrator"}
-        if default_perm not in allowed_modes:
-            default_perm = "t"
-
-        nsudo_ok, nsudo_path, nsudo_reason = ensure_nsudo_available()
-        if not nsudo_ok:
-            # NSudo不可用，保持真实管理员权限，不造假
-            log_event("SYSTEM", "提权", "失败", "NSudo前置检查失败: " + nsudo_reason)
-            ti_status = actual_status
-            ti_elevated = False
-            privilege_failure_detail = "NSudo不可用，无法提权到TI/SYSTEM。当前真实权限: " + actual_status + "。失败原因: " + nsudo_reason
-        elif default_perm == "administrator":
-            # 用户明确选择管理员模式，保持真实权限
-            ti_elevated = False
-            ti_status = actual_status
-            log_event("SYSTEM", "提权", "用户选择", "default_permission=administrator，保持管理员权限运行: " + actual_status)
-        elif default_perm == "system":
-            kernel32.CloseHandle(mutex)
-            time.sleep(0.3)
-            if elevate_via_nsudo_system_only():
-                log_event("SYSTEM", "提权", "成功", "NSudo已按SYSTEM模式发起重启")
-                time.sleep(2)
-                # os._exit 跳过 bootloader 清理，避免安全软件锁 _MEI 文件弹 Warning
+            if mutex:
+                kernel32.CloseHandle(mutex)
+            if run_as_admin():
                 _final_exit(0)
-            # 提权失败，保持真实权限，不造假
-            log_event("SYSTEM", "提权", "失败", "NSudo SYSTEM提权未成功发起新实例")
+            # 修复(2026-10-17)：管理员提权未发起（UAC取消/ShellExecuteW失败）
+            # 不再静默退出（原行为=用户“双击没反应”）——以当前真实权限继续
+            # 启动，并如实展示失败原因与降级后的权限。
+            log_event("SYSTEM", "提权", "失败", "管理员提权未发起，以当前权限继续运行")
             ti_status = actual_status
             ti_elevated = False
-            privilege_failure_detail = "NSudo SYSTEM提权失败，当前真实权限: " + actual_status
+            privilege_failure_detail = ("管理员权限提权被取消或失败，当前以 " + actual_status
+                                        + " 权限运行（普通权限下恢复 UserChoice 可能失败）")
             mutex, _ = create_single_instance_mutex()
         else:
-            kernel32.CloseHandle(mutex)
-            time.sleep(0.3)
-            if elevate_via_nsudo():
-                log_event("SYSTEM", "提权", "成功", "NSudo已按TI模式发起重启")
-                time.sleep(2)
-                # os._exit 跳过 bootloader 清理，避免安全软件锁 _MEI 文件弹 Warning
-                _final_exit(0)
-            # 提权失败，保持真实权限，不造假
-            log_event("SYSTEM", "提权", "失败", "NSudo TI提权未成功发起新实例")
-            ti_status = actual_status
-            ti_elevated = False
-            privilege_failure_detail = "NSudo TI提权失败，当前真实权限: " + actual_status
-            mutex, _ = create_single_instance_mutex()
+            allowed_modes = {"t", "system", "administrator"}
+            if default_perm not in allowed_modes:
+                default_perm = "t"
 
+            nsudo_ok, nsudo_path, nsudo_reason = ensure_nsudo_available()
+            if not nsudo_ok:
+                # NSudo不可用，保持真实管理员权限，不造假
+                log_event("SYSTEM", "提权", "失败", "NSudo前置检查失败: " + nsudo_reason)
+                ti_status = actual_status
+                ti_elevated = False
+                privilege_failure_detail = "NSudo不可用，无法提权到TI/SYSTEM。当前真实权限: " + actual_status + "。失败原因: " + nsudo_reason
+            elif default_perm == "administrator":
+                # 用户明确选择管理员模式，保持真实权限
+                ti_elevated = False
+                ti_status = actual_status
+                log_event("SYSTEM", "提权", "用户选择", "default_permission=administrator，保持管理员权限运行: " + actual_status)
+            elif default_perm == "system":
+                if mutex:
+                    kernel32.CloseHandle(mutex)
+                time.sleep(0.3)
+                if elevate_via_nsudo_system_only():
+                    log_event("SYSTEM", "提权", "成功", "NSudo已按SYSTEM模式发起重启")
+                    time.sleep(2)
+                    # os._exit 跳过 bootloader 清理，避免安全软件锁 _MEI 文件弹 Warning
+                    _final_exit(0)
+                # 提权失败，保持真实权限，不造假
+                log_event("SYSTEM", "提权", "失败", "NSudo SYSTEM提权未成功发起新实例")
+                ti_status = actual_status
+                ti_elevated = False
+                privilege_failure_detail = "NSudo SYSTEM提权失败，当前真实权限: " + actual_status
+                mutex, _ = create_single_instance_mutex()
+            else:
+                if mutex:
+                    kernel32.CloseHandle(mutex)
+                time.sleep(0.3)
+                if elevate_via_nsudo():
+                    log_event("SYSTEM", "提权", "成功", "NSudo已按TI模式发起重启")
+                    time.sleep(2)
+                    # os._exit 跳过 bootloader 清理，避免安全软件锁 _MEI 文件弹 Warning
+                    _final_exit(0)
+                # 提权失败，保持真实权限，不造假
+                log_event("SYSTEM", "提权", "失败", "NSudo TI提权未成功发起新实例")
+                ti_status = actual_status
+                ti_elevated = False
+                privilege_failure_detail = "NSudo TI提权失败，当前真实权限: " + actual_status
+                mutex, _ = create_single_instance_mutex()
+
+    _remapped = True  # 非 TI 无需重映射
     if ti_elevated:
-        remap_hkcu_to_interactive_user()
+        # 修复(2026-11-15)：此前丢弃返回值。remap 失败时 privilege.HKCU 仍指向
+        # SYSTEM 的 .DEFAULT，紧接着的 add_to_autostart 会把自启项写进
+        # HKU\.DEFAULT\...\Run——写入"成功"但普通用户登录后不生效，且无任何报错。
+        try:
+            _remapped = bool(remap_hkcu_to_interactive_user())
+        except Exception as _e:
+            _remapped = False
+            log_event("SYSTEM", "HKCU重映射", "异常", str(_e))
+        if not _remapped:
+            log_event("SYSTEM", "HKCU重映射", "失败",
+                      "用户配置单元重映射未成功：用户级关联可能读取不到，本次跳过开机自启写入")
 
-    # 添加开机自启
-    if not is_autostart_set():
+    # 添加开机自启（仅在 HKCU 指向真实用户配置单元时写入，避免自启写到 .DEFAULT）
+    if not is_autostart_set() and _remapped:
         if add_to_autostart():
             print("此程序已添加到开机自启")
             log_event("SYSTEM", "自启动", "已添加", "注册表HKCU\\Run")
@@ -429,8 +374,9 @@ def main():
                      privilege_failure_detail=privilege_failure_detail,
                      start_minimized=start_minimized)
     app.run()
-    # 保持互斥体直到程序退出
-    kernel32.CloseHandle(mutex)
+    # 保持互斥体直到程序退出（互斥体创建失败时句柄为 None，CloseHandle(NULL) 无害）
+    if mutex:
+        kernel32.CloseHandle(mutex)
     # os._exit 跳过 bootloader 退出清理，避免安全软件锁 _MEI 文件弹 Warning；
     # 残留 _MEI 目录由下次启动时的空目录清理兜底
     _final_exit(0)

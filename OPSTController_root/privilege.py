@@ -183,13 +183,22 @@ def set_registry_acl_ctypes(root, sub_key, lock=True):
             return False, f"RegOpenKeyEx失败(err={ret})"
         try:
             if lock:
-                # SDDL: 允许SYSTEM和TI完全控制，拒绝Users/BA写入，System完整性标签
-                sddl = (f"D:(A;;KA;;;SY)(A;;KA;;;{_TI_SID})"
-                        f"(D;;SD;;;BU)(D;;SD;;;BA)"
+                # 修复(F8c/#12)：原 `(D;;SD;;;BU)(D;;SD;;;BA)` 的 "SD" 令牌在
+                # Windows SDK 的 SDDL 解析中语义为空/仅 DELETE，两条 Deny 实际
+                # 拒绝空集（防护仅靠"无 allow ACE 默认拒绝"）。改为显式拒绝
+                # KEY_WRITE(0x20006 = KEY_SET_VALUE|KEY_CREATE_SUB_KEY|标准写)，
+                # 放在 Allow 之前（Deny 优先），并保留 System 完整性标签。
+                sddl = (f"D:(D;;0x00020006;;;BU)(D;;0x00020006;;;BA)"
+                        f"(A;;KA;;;SY)(A;;KA;;;{_TI_SID})"
                         f"S:(ML;;NW;;;S-1-16-16384)")
             else:
-                # 解锁：允许SYSTEM/BA/BU/TI完全控制，无完整性标签
-                sddl = f"D:(A;;KA;;;SY)(A;;KA;;;BA)(A;;KA;;;BU)(A;;KA;;;{_TI_SID})"
+                # 修复(B1)：解锁必须同时清除 System 完整性标签（SACL）——
+                # 此前只写 DACL，SACL 的 ML 标签残留，低完整性进程仍被拒绝写入；
+                # 解锁 SD 以空 SACL("S:") 替换原 SACL，DACL 恢复宽松允许集合。
+                # （TI/SYSTEM 下具备 SeSecurityPrivilege 可写 SACL；无特权时
+                # 锁/解本就整体失败，属预期，已由调用方如实上报）
+                sddl = ("D:(A;;KA;;;SY)(A;;KA;;;BA)(A;;KA;;;BU)"
+                        f"(A;;KA;;;{_TI_SID})S:")
             pSD = ctypes.c_void_p()
             sdLen = ctypes.c_ulong()
             if not _ConvertStringSDToSD(sddl, 1, ctypes.byref(pSD), ctypes.byref(sdLen)):
@@ -197,6 +206,9 @@ def set_registry_acl_ctypes(root, sub_key, lock=True):
             try:
                 sec_info = _DACL_SECURITY_INFORMATION
                 if lock:
+                    sec_info |= _SACL_SECURITY_INFORMATION
+                else:
+                    # 修复(B1)：解锁时连同 SACL 一起替换（清除残留完整性标签）
                     sec_info |= _SACL_SECURITY_INFORMATION
                 if not _SetKernelObjectSecurity(hKey, sec_info, pSD):
                     err = ctypes.get_last_error()
@@ -948,6 +960,16 @@ def _find_user_sid_by_enumeration():
 HKCU_REMAPPED = False  # 全局标记：HKCU是否已成功重映射到用户配置单元
 
 
+def hkcu_is_remapped():
+    """HKCU 是否已重映射到交互用户配置单元（跨模块唯一正确判据）。
+    修复(2026-11-15)：HKCU_REMAPPED 是模块级变量，其他模块通过
+    `from privilege import *` 只拿到导入时的值副本，重映射后永不更新
+    （engine/process/baseline/main_window 因此恒为 False，engine 的
+    _verify_hkcu_mapping 首行即 return，自愈机制沦为死代码）。
+    跨模块判断一律调用本函数，不要读裸变量。"""
+    return bool(HKCU_REMAPPED)
+
+
 def remap_hkcu_to_interactive_user():
     """当以SYSTEM/TI运行时，将全局HKCU重映射到当前登录用户的配置单元。
     这是修复'TI下检测不全/保护失效'的核心：SYSTEM的HKCU指向.DEFAULT，
@@ -1148,11 +1170,18 @@ def force_delete_userchoice(ext):
     uc_path = f"{USERCHOICE_BASE}\\{ext}\\UserChoice"
     reg_path = _get_uc_registry_path(ext)
     # 先检查键是否存在，不存在则无需删除，直接成功
+    # 修复(2026-11-14 P1-4)：原实现把所有 OSError（含"拒绝访问/被锁"）都当成
+    # "键已不存在(无需删除)"并 return True —— 结果是根本没删就报成功，
+    # 恢复流程以为 UserChoice 已回退，实际打开方式没变。
+    # 只有 FileNotFoundError 才是"真的不存在"；权限类错误必须继续走删除分支。
     try:
         kh = winreg.OpenKey(HKCU, uc_path, 0, KEY_READ_64)
         winreg.CloseKey(kh)
-    except OSError:
+    except FileNotFoundError:
         return True, "键已不存在(无需删除)"
+    except OSError:
+        # 打不开 ≠ 不存在：可能是拒绝访问/被占用，继续尝试删除
+        pass
     # 方法1: winreg DeleteKey
     try:
         winreg.DeleteKey(HKCU, uc_path)
@@ -1273,6 +1302,25 @@ if (Test-Path $path) {{
         if "OK" in r.stdout:
             return True, "清空值(未删键)"
     except Exception:
+        pass
+    # 收尾校验：只有"键真的不存在"或"键里已无 ProgId/Hash"才算删除成功。
+    # 拒绝把"拒绝访问"当成功——否则恢复流程会报告"已恢复"而用户双击没变化。
+    try:
+        with winreg.OpenKey(HKCU, uc_path, 0, KEY_READ_64) as _kh:
+            try:
+                _p = winreg.QueryValueEx(_kh, "ProgId")[0]
+            except OSError:
+                _p = None
+            try:
+                _h = winreg.QueryValueEx(_kh, "Hash")[0]
+            except OSError:
+                _h = None
+        if not _p and not _h:
+            return True, "值已清空(等效删除,系统回退类根默认)"
+        return False, "10种方法均失败(UserChoice仍存在)"
+    except FileNotFoundError:
+        return True, "已删除(收尾校验键不存在)"
+    except OSError:
         pass
     return False, "10种方法均失败"
 
@@ -1483,6 +1531,13 @@ def resume_process(pid):
         ctypes.windll.kernel32.CloseHandle(hProcess)
 
 
+def _safe_ps_single_quote(s):
+    """修复(F6/#10)：扩展名/ProgId 等外部可控字符串拼入 PowerShell 脚本时的
+    单引号转义（单引号→''）。此前 `$path = "{reg_path}"` 用双引号包裹，
+    含 `$(...)`/`"`/反引号的扩展名可注入 PS 命令（条件性注入）。"""
+    return str(s).replace("'", "''")
+
+
 def set_registry_integrity_label(reg_path, level="system"):
     """给注册表键设置完整性标签（SACL中的SYSTEM_MANDATORY_LABEL_ACE）。
     level: untrusted/low/medium/high/system
@@ -1491,10 +1546,13 @@ def set_registry_integrity_label(reg_path, level="system"):
     sid_str = _INTEGRITY_SIDS.get(level)
     if not sid_str:
         return False, f"未知级别: {level}"
+    # 修复(F6/#10)：reg_path 来自外部可控的扩展名/ProgId，拼 PS 双引号串可注入
+    # `$(...)`/`"`/反引号 → 改用单引号字面量（'' 转义单引号），内容完全字面化
+    _safe_path = _safe_ps_single_quote(reg_path)
     # 用PowerShell设置（最可靠）
     ps_cmd = rf'''
 $ErrorActionPreference = "Stop"
-$path = "{reg_path}"
+$path = '{_safe_path}'
 if (Test-Path $path) {{
     $acl = Get-Acl -Path $path -Audit
     $sid = New-Object System.Security.Principal.SecurityIdentifier("{sid_str}")
@@ -1535,10 +1593,108 @@ if (Test-Path $path) {{
         return False, str(e)
 
 
+class _SECURITY_ATTRIBUTES(ctypes.Structure):
+    _fields_ = [("nLength", wintypes.DWORD),
+                ("lpSecurityDescriptor", ctypes.c_void_p),
+                ("bInheritHandle", wintypes.BOOL)]
+
+
+def _current_user_sid_string():
+    """当前进程令牌用户 SID（字符串）。失败返回空串。"""
+    try:
+        _adv = ctypes.WinDLL('advapi32', use_last_error=True)
+        _k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        _k32.GetCurrentProcess.restype = ctypes.c_void_p
+        _adv.OpenProcessToken.restype = ctypes.c_int
+        _adv.OpenProcessToken.argtypes = [ctypes.c_void_p, wintypes.DWORD,
+                                          ctypes.POINTER(ctypes.c_void_p)]
+        _adv.GetTokenInformation.restype = ctypes.c_int
+        _adv.GetTokenInformation.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                             ctypes.c_void_p, wintypes.DWORD,
+                                             ctypes.POINTER(wintypes.DWORD)]
+        _adv.ConvertSidToStringSidW.restype = ctypes.c_int
+        _adv.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p,
+                                                ctypes.POINTER(ctypes.c_wchar_p)]
+        _adv.LocalFree.restype = ctypes.c_void_p
+        _adv.LocalFree.argtypes = [ctypes.c_void_p]
+        hTok = ctypes.c_void_p()
+        if not _adv.OpenProcessToken(_k32.GetCurrentProcess(), 0x0008, ctypes.byref(hTok)):
+            return ""
+        try:
+            need = wintypes.DWORD()
+            _adv.GetTokenInformation(hTok, 1, None, 0, ctypes.byref(need))
+            if need.value <= 0:
+                return ""
+            buf = ctypes.create_string_buffer(need.value)
+            if not _adv.GetTokenInformation(hTok, 1, buf, need.value, ctypes.byref(need)):
+                return ""
+            # TOKEN_USER 结构首字段即 PSID（64 位下为 8 字节指针）
+            sid_ptr = ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p)).contents.value
+            if not sid_ptr:
+                return ""
+            out = ctypes.c_wchar_p()
+            if not _adv.ConvertSidToStringSidW(sid_ptr, ctypes.byref(out)):
+                return ""
+            s = out.value or ""
+            _adv.LocalFree(out)
+            return s
+        finally:
+            _k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            _k32.CloseHandle(hTok)
+    except Exception:
+        return ""
+
+
+def _restricted_named_object_sa():
+    """构建受限安全属性：命名互斥体/事件仅 SYSTEM/管理员/TrustedInstaller/
+    当前用户可访问。修复(F9/#14)：此前 EXIT/SHOW/MUTEX 均为默认安全描述符，
+    同会话普通进程 SetEvent(Exit_Event) 即可无鉴权停掉保护（--stop 逃生门
+    保留给管理员，普通用户被拒）。返回 (sa, pSD) 或 (None, None)。"""
+    try:
+        _usr = _current_user_sid_string()
+        _extra = f"(A;;GA;;;{_usr})" if _usr else ""
+        sddl = ("D:(A;;GA;;;SY)(A;;GA;;;BA)"
+                f"(A;;GA;;;{_TI_SID}){_extra}")
+        pSD = ctypes.c_void_p()
+        sdLen = ctypes.c_ulong()
+        if not _ConvertStringSDToSD(sddl, 1, ctypes.byref(pSD), ctypes.byref(sdLen)):
+            return None, None
+        sa = _SECURITY_ATTRIBUTES()
+        sa.nLength = ctypes.sizeof(_SECURITY_ATTRIBUTES)
+        sa.lpSecurityDescriptor = pSD
+        sa.bInheritHandle = False
+        return sa, pSD
+    except Exception:
+        return None, None
+
+
 def create_single_instance_mutex():
-    """创建命名互斥体，返回 (mutex_handle, is_first_instance)"""
-    mutex = _CreateMutexW(None, False, MUTEX_NAME)
-    is_first = (ctypes.get_last_error() != 183)  # 183 = ERROR_ALREADY_EXISTS
+    """创建命名互斥体，返回 (mutex_handle, is_first_instance)
+    修复(F9/#14)：互斥体带受限 DACL（SYSTEM/管理员/TI/当前用户）。
+    修复(B9)：句柄创建失败（非"已存在"）时告警并返回空句柄+True
+    （不再静默继续依赖无效句柄；单实例保护降级为尽力而为）。"""
+    sa, pSD = _restricted_named_object_sa()
+    try:
+        mutex = _CreateMutexW(ctypes.byref(sa) if sa else None, False, MUTEX_NAME)
+    finally:
+        if pSD:
+            _LocalFree(pSD)
+    _err = ctypes.get_last_error()
+    if not mutex and _err not in (183, 0):
+        # 修复(B9)：创建失败（如 DACL 拒绝/名称冲突）→ 明确告警，不假装成功
+        try:
+            log_event("SYSTEM", "单实例", "创建失败",
+                      f"CreateMutexW 返回空句柄 err={_err}，单实例保护降级")
+        except Exception:
+            pass
+        # 修复(2026-11-15)：ERROR_ACCESS_DENIED(5) 说明互斥体已被更高权限的实例
+        # 创建（TI/SYSTEM 的受限 DACL 不接受当前 token 打开）——这是"已有实例"，
+        # 不是"创建失败"。原实现返回 True（当首实例）会让两个实例并存、互相
+        # 锁定/解锁同一批注册表键。权限拒绝一律判为非首实例。
+        if _err == 5:
+            return None, False
+        return None, True
+    is_first = (_err != 183)  # 183 = ERROR_ALREADY_EXISTS
     return mutex, is_first
 
 
@@ -1562,12 +1718,19 @@ def activate_existing_instance():
 
 
 def create_exit_event():
-    """创建退出信号事件（自动重置），返回句柄"""
+    """创建退出信号事件（自动重置），返回句柄
+    修复(F9/#14)：事件带受限 DACL（SYSTEM/管理员/TI/当前用户），
+    普通进程 SetEvent 被拒（无法静默停保护）。"""
     _CreateEventW = kernel32.CreateEventW
     _CreateEventW.restype = ctypes.c_void_p
     _CreateEventW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_wchar_p]
-    # bManualReset=False(自动重置), bInitialState=False
-    return _CreateEventW(None, False, False, EXIT_EVENT_NAME)
+    sa, pSD = _restricted_named_object_sa()
+    try:
+        # bManualReset=False(自动重置), bInitialState=False
+        return _CreateEventW(ctypes.byref(sa) if sa else None, False, False, EXIT_EVENT_NAME)
+    finally:
+        if pSD:
+            _LocalFree(pSD)
 
 
 def signal_exit():
@@ -1601,11 +1764,17 @@ def check_exit_event(hEvent):
 
 
 def create_show_event():
-    """创建显示窗口事件（自动重置）"""
+    """创建显示窗口事件（自动重置），返回句柄
+    修复(F9/#14)：事件带受限 DACL（SYSTEM/管理员/TI/当前用户）。"""
     _CreateEventW = kernel32.CreateEventW
     _CreateEventW.restype = ctypes.c_void_p
     _CreateEventW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_wchar_p]
-    return _CreateEventW(None, False, False, SHOW_EVENT_NAME)
+    sa, pSD = _restricted_named_object_sa()
+    try:
+        return _CreateEventW(ctypes.byref(sa) if sa else None, False, False, SHOW_EVENT_NAME)
+    finally:
+        if pSD:
+            _LocalFree(pSD)
 
 
 def signal_show_window():
@@ -1704,7 +1873,9 @@ def is_admin():
 
 def _kill_opst_except_self():
     """taskkill 所有 OPSTcontroller 进程（排除自身 PID）。
-    修复：taskkill /IM 会误杀 --stop 实例自己，导致提权强杀流程中断。"""
+    修复：taskkill /IM 会误杀 --stop 实例自己，导致提权强杀流程中断。
+    修复(B3/#16)：仅终止完整路径位于本程序目录的进程——tasklist 只给映像名，
+    先用 OpenProcess+QueryFullProcessImageNameW 校验路径，同名良性程序不误杀。"""
     try:
         r = _run(['tasklist', '/FI', 'IMAGENAME eq OPSTcontroller.exe', '/FO', 'CSV'],
                  capture_output=True, text=True)
@@ -1717,9 +1888,36 @@ def _kill_opst_except_self():
                 pid = parts[1].strip('"').strip()
                 if pid.isdigit() and int(pid) != os.getpid():
                     pids.append(pid)
+        _exe_dir = os.path.normcase(os.path.dirname(os.path.abspath(sys.executable)))
+        killed = 0
         for pid in pids:
+            try:
+                _k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+                _k32.OpenProcess.restype = ctypes.c_void_p
+                _k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+                _k32.QueryFullProcessImageNameW.argtypes = [
+                    ctypes.c_void_p, wintypes.DWORD, ctypes.c_wchar_p,
+                    ctypes.POINTER(wintypes.DWORD)]
+                _k32.QueryFullProcessImageNameW.restype = ctypes.c_int
+                _k32.CloseHandle.argtypes = [ctypes.c_void_p]
+                _h = _k32.OpenProcess(0x1000, False, int(pid))  # QUERY_LIMITED_INFORMATION
+                if not _h:
+                    continue
+                try:
+                    _buf = ctypes.create_unicode_buffer(1024)
+                    _size = wintypes.DWORD(1024)
+                    if not _k32.QueryFullProcessImageNameW(_h, 0, _buf, ctypes.byref(_size)):
+                        continue
+                    _full = os.path.normcase(_buf.value)
+                    if os.path.dirname(_full) != _exe_dir:
+                        continue  # 同名非本程序，跳过
+                finally:
+                    _k32.CloseHandle(_h)
+            except Exception:
+                continue
             _run(['taskkill', '/F', '/PID', pid], capture_output=True)
-        return len(pids)
+            killed += 1
+        return killed
     except Exception:
         return 0
 
@@ -1747,14 +1945,36 @@ def _force_kill_all_opst():
         killed = 0
         pe = _PE32()
         pe.dwSize = ctypes.sizeof(_PE32)
+        # 修复(F10/#16)：仅按映像名强杀会误杀同名良性程序；只终止完整路径
+        # 位于本程序目录（或其 _internal 同源目录）的 OPSTcontroller 进程。
+        _exe_dir = os.path.normcase(os.path.dirname(os.path.abspath(sys.executable)))
+        _QF = kernel32.QueryFullProcessImageNameW
+        _QF.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.c_wchar_p,
+                        ctypes.POINTER(wintypes.DWORD)]
+        _QF.restype = ctypes.c_int
         if kernel32.Process32FirstW(snapshot, ctypes.byref(pe)):
             while True:
                 if pe.szExeFile.lower() == "opstcontroller.exe" and pe.th32ProcessID != self_pid:
-                    h = kernel32.OpenProcess(0x1001, False, pe.th32ProcessID)  # TERMINATE|QUERY
+                    h = kernel32.OpenProcess(0x1000 | 0x0001, False, pe.th32ProcessID)  # QUERY_LIMITED|TERMINATE
                     if h:
-                        if kernel32.TerminateProcess(h, 1):
-                            killed += 1
-                        kernel32.CloseHandle(h)
+                        try:
+                            _path_ok = False
+                            buf = ctypes.create_unicode_buffer(1024)
+                            size = wintypes.DWORD(1024)
+                            if _QF(h, 0, buf, ctypes.byref(size)):
+                                _full = os.path.normcase(buf.value)
+                                _path_ok = (os.path.dirname(_full) == _exe_dir)
+                            if _path_ok:
+                                if kernel32.TerminateProcess(h, 1):
+                                    killed += 1
+                            else:
+                                try:
+                                    log_event("KillAdmin", "跳过", "路径不符",
+                                              f"PID={pe.th32ProcessID} 路径={buf.value or '?'} 不属于本程序目录，不误杀")
+                                except Exception:
+                                    pass
+                        finally:
+                            kernel32.CloseHandle(h)
                 if not kernel32.Process32NextW(snapshot, ctypes.byref(pe)):
                     break
         kernel32.CloseHandle(snapshot)
@@ -1772,23 +1992,30 @@ def _force_kill_all_opst():
 
 
 def run_as_admin():
-    """以管理员权限重新启动程序"""
+    """以管理员权限重新启动程序。
+    返回 True=已发起提权（当前进程应退出）；False=提权未发起
+    （UAC 被取消 / ShellExecuteW 失败 / 无 runas 支持）。
+    修复(2026-10-17)：调用方不再无脑退出——提权失败时必须继续以
+    当前真实权限运行并向用户如实展示，杜绝「双击没反应」式静默退出。"""
     try:
         if getattr(sys, 'frozen', False):
             # 打包后：直接以管理员身份运行 exe
             params = ' '.join([f'"{arg}"' for arg in sys.argv[1:]])
-            ctypes.windll.shell32.ShellExecuteW(
+            h = ctypes.windll.shell32.ShellExecuteW(
                 None, "runas", sys.executable, params, None, 1
             )
         else:
             # 脚本模式：python script.py
             script = os.path.abspath(sys.argv[0])
             params = ' '.join([f'"{arg}"' for arg in sys.argv[1:]])
-            ctypes.windll.shell32.ShellExecuteW(
+            h = ctypes.windll.shell32.ShellExecuteW(
                 None, "runas", sys.executable, f'"{script}" {params}', None, 1
             )
+        # ShellExecuteW 返回值 >32 表示成功（HINSTANCE），0~32 为失败码
+        return bool(h and int(h) > 32)
     except Exception as e:
         print(f"无法提升权限: {e}")
+        return False
 
 
 def get_current_token_privileges():
@@ -1983,9 +2210,9 @@ def get_real_permission_detail():
         elif user_sid.startswith("S-1-5-80-956008885-"):
             status = "TI(TrustedInstaller)"
             is_ti_system = True
-        elif user_sid.startswith("S-1-5-80-"):
-            status = "TI(TrustedInstaller)"
-            is_ti_system = True
+        # 修复(2026-10-17)：其余 S-1-5-80 服务账户（LocalService/NetworkService/
+        # 任意 Windows 服务）一律不是 TrustedInstaller，不再被误判为 TI——
+        # 原第二个 startswith("S-1-5-80-") 分支会把任何服务账户标成 TI。
         else:
             try:
                 is_admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
@@ -2297,8 +2524,63 @@ def run_as_trustedinstaller():
         return False
 
 
+# 修复(F5/#9)：vendored NSudo 组件 SHA-256 固定清单（2021/10-06 版本，静态 vendored）。
+# runtime 目录可写 → 攻击者可替换 NSudo 窃取提权（以 TI/SYSTEM 执行任意代码）；
+# 执行前强校验命中固定哈希，未命中一律拒绝提权并记录明确原因。
+_NSudo_KNOWN_HASHES = {
+    "NSudoLC.exe": "0078824FF64BDBC2640A654E0C0E0392534D146749DED592A150E64354ED280E",
+    "NSudoLG.exe": "BDD9286EAEFC70E313748693A0372EAA18DE535FFEBFAE0EF658F88F53073E6F",
+    "NSudoAPI.dll": "DE6DEB7483D8C7188DBEC858028F077B53F588FAEDC8CC799E7D546B098618C6",
+    "NSudoDM.dll": "11C46CB8F4208FD25C77CDC688204F3252B07B50C481C15454AF745652D60784",
+}
+
+
+def _sha256_file(path):
+    """计算文件 SHA-256（大写十六进制）。"""
+    try:
+        import hashlib
+        h = hashlib.sha256()
+        with open(path, 'rb') as f:
+            for chunk in iter(lambda: f.read(1 << 20), b''):
+                h.update(chunk)
+        return h.hexdigest().upper()
+    except Exception:
+        return ""
+
+
+def _verify_nsudo_integrity(exe_path, name):
+    """修复(F5/#9)：执行前校验 NSudo 组件完整性——PE 头有效 + SHA-256 命中
+    固定清单（含关联 DLL）。返回 (ok, reason)。"""
+    try:
+        if not os.path.isfile(exe_path):
+            return False, "文件不存在"
+        with open(exe_path, 'rb') as f:
+            head = f.read(2)
+        if head != b'MZ':
+            return False, "非有效PE(MZ头缺失)"
+        pinned = _NSudo_KNOWN_HASHES.get(name)
+        if not pinned:
+            return False, f"{name} 无固定哈希清单，拒绝执行"
+        got = _sha256_file(exe_path)
+        if got != pinned:
+            return False, (f"SHA-256 不匹配(期望{pinned[:12]}... 实际{got[:12]}...)，"
+                           f"疑似被替换，拒绝提权")
+        base = os.path.dirname(exe_path)
+        for dll, dhash in (("NSudoAPI.dll", _NSudo_KNOWN_HASHES["NSudoAPI.dll"]),
+                           ("NSudoDM.dll", _NSudo_KNOWN_HASHES["NSudoDM.dll"])):
+            dp = os.path.join(base, dll)
+            if not os.path.isfile(dp):
+                return False, f"关联组件缺失: {dll}"
+            if _sha256_file(dp) != dhash:
+                return False, f"关联组件被替换: {dll}"
+        return True, "OK"
+    except Exception as e:
+        return False, f"校验异常: {e}"
+
+
 def _find_nsudo_exe():
-    """严格查找 NSudo：优先运行时目录/程序目录，支持 OPST_NSudo_PATH 环境变量覆盖，拒绝模糊搜索与个人路径。"""
+    """严格查找 NSudo：优先运行时目录/程序目录，支持 OPST_NSudo_PATH 环境变量覆盖，拒绝模糊搜索与个人路径。
+    修复(F5/#9)：找到候选后先做完整性校验（PE+SHA-256 固定清单），校验失败跳过该候选并记录原因。"""
     roots = []
     for base in (
         os.environ.get("OPST_NSudo_PATH", ""),
@@ -2330,7 +2612,12 @@ def _find_nsudo_exe():
                             shutil.copy2(path, target)
                     except Exception:
                         pass
-                    return target if os.path.exists(target) else path
+                    cand = target if os.path.exists(target) else path
+                    ok_v, reason_v = _verify_nsudo_integrity(cand, name)
+                    if not ok_v:
+                        log_event("NSudo", "完整性校验失败", name, reason_v)
+                        continue  # 尝试下一个候选（LG / NSudo.exe）
+                    return cand
     return None
 
 
@@ -2350,6 +2637,89 @@ def ensure_nsudo_available():
     if not ok:
         return False, None, result
     return True, result, "OK"
+
+
+def _process_token_sid(pid):
+    """读取指定进程 token 的 User SID 字符串；任何失败返回 None。
+    修复(2026-11-15 L7)：提权成功判据此前只比较 PID，不校验新实例的真实权限。
+    NSudo 被安全软件拦截/降权/映像被替换时，新实例是普通权限进程，程序却认定
+    提权成功并 os._exit 让位——用户看到"重启成功"、权限栏仍是普通用户。"""
+    try:
+        import ctypes as _ct
+        from ctypes import wintypes as _wt
+        _k32 = _ct.WinDLL("kernel32", use_last_error=True)
+        _adv = _ct.WinDLL("advapi32", use_last_error=True)
+        _adv.GetTokenInformation.argtypes = [_wt.HANDLE, _ct.c_int, _ct.c_void_p,
+                                            _wt.DWORD, _ct.POINTER(_wt.DWORD)]
+        _adv.GetTokenInformation.restype = _wt.BOOL
+        _adv.ConvertSidToStringSidW.argtypes = [_ct.c_void_p, _ct.POINTER(_ct.c_wchar_p)]
+        _adv.ConvertSidToStringSidW.restype = _wt.BOOL
+        h_proc = _k32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h_proc:
+            return None
+        try:
+            h_tok = _wt.HANDLE()
+            if not _adv.OpenProcessToken(_wt.HANDLE(h_proc), 0x0008, _ct.byref(h_tok)):
+                return None
+            try:
+                need = _wt.DWORD(0)
+                _adv.GetTokenInformation(h_tok, 1, None, 0, _ct.byref(need))  # TokenUser
+                buf = _ct.create_string_buffer(max(int(need.value), 16))
+                if not _adv.GetTokenInformation(h_tok, 1, buf, need, _ct.byref(need)):
+                    return None
+                psid = _ct.cast(buf, _ct.POINTER(_ct.c_void_p))[0]
+                p_str = _ct.c_wchar_p()
+                if not _adv.ConvertSidToStringSidW(_ct.c_void_p(psid), _ct.byref(p_str)):
+                    return None
+                try:
+                    return p_str.value
+                finally:
+                    try:
+                        _k32.LocalFree(_ct.cast(p_str, _ct.c_void_p))
+                    except Exception:
+                        pass
+            finally:
+                _k32.CloseHandle(h_tok)
+        finally:
+            _k32.CloseHandle(_wt.HANDLE(h_proc))
+    except Exception:
+        return None
+
+
+def _wait_nsudo_new_instance(timeout=10.0, interval=0.5):
+    """等待 NSudo 拉起的新实例：轮询 tasklist，出现「与当前 PID 不同的」
+    OPSTcontroller.exe 才判定提权子进程真的启动。
+    修复(B8/用户反馈)：旧逻辑只查同名进程存在——当前实例自己就在 tasklist 里，
+    恒成立，NSudo 实际失败也会误判成功，导致当前实例被 os._exit 杀掉、
+    用户看不到任何新窗口。
+    修复(2026-11-15 L7)：再加上 token 校验——新实例必须是 TrustedInstaller
+    (TI_SID) 或 SYSTEM(S-1-5-18)，否则判为"提权未生效"并继续等待/最终报失败。
+    读不到 token（权限受限）时保持原行为，不因此判失败。"""
+    pid_self = os.getpid()
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            out = os.popen(
+                'tasklist /FI "IMAGENAME eq OPSTcontroller.exe" /FO CSV /NH').read()
+            for line in out.splitlines():
+                parts = line.split('","')
+                if len(parts) >= 2:
+                    pid_s = parts[1].strip().strip('"')
+                    if pid_s.isdigit() and int(pid_s) != pid_self:
+                        _sid_new = _process_token_sid(int(pid_s))
+                        if _sid_new and _sid_new not in (_TI_SID, "S-1-5-18"):
+                            try:
+                                log_event("NSudo", "验证", "提权未生效",
+                                          f"新实例 PID={pid_s} token={_sid_new}"
+                                          f"（期望 {_TI_SID} 或 S-1-5-18）")
+                            except Exception:
+                                pass
+                            continue
+                        return True
+        except Exception:
+            pass
+        time.sleep(interval)
+    return False
 
 
 def elevate_via_nsudo():
@@ -2376,17 +2746,18 @@ def elevate_via_nsudo():
                 out = (proc.stdout or "") + (proc.stderr or "")
                 log_event("NSudo", "输出", f"返回码={proc.returncode}", out[:500] if out else "(无输出)")
                 if proc.returncode == 0:
-                    time.sleep(1)
-                    found = any('OPSTcontroller.exe' in line for line in os.popen('tasklist /FI "IMAGENAME eq OPSTcontroller.exe" /NH').read().splitlines())
-                    if found:
-                        log_event("NSudo", "验证", "目标进程已启动", "")
+                    if _wait_nsudo_new_instance():
+                        log_event("NSudo", "验证", "已观察到新的 OPSTcontroller 实例（PID 不同于当前进程）", "")
                         return True, out
-                    log_event("NSudo", "验证", "目标进程未找到，NSudo 命令已返回，但未观察到新实例", "")
+                    log_event("NSudo", "验证", "NSudo 命令已返回，但未观察到新实例（可能被拦截或目标未启动）", "")
                     return False, out
                 return False, out
             except subprocess.TimeoutExpired:
-                log_event("NSudo", "超时", f"模式={user_mode} 超时，可能已启动新实例", "")
-                return True, "timeout(可能已启动)"
+                # NSudo 自身挂起：仍轮询看新实例是否已出现
+                log_event("NSudo", "超时", f"模式={user_mode} 超时，继续等待新实例…", "")
+                if _wait_nsudo_new_instance():
+                    return True, "timeout(但已观察到新实例)"
+                return False, "timeout"
             except Exception as e:
                 log_event("NSudo", "异常", f"模式={user_mode}: {e}", "")
                 return False, str(e)
@@ -2421,14 +2792,18 @@ def elevate_via_nsudo_system_only():
         env = os.environ.copy()
         args = [nsudo_exe, "-U:S", "-P:E", "-ShowWindowMode:Show", target]
         log_event("NSudo", "调用", "尝试模式=S(SYSTEM)", " ".join(args))
-        proc = _run(args, cwd=RUNTIME_DIR, env=env, capture_output=True, text=True, timeout=20)
-        if proc.returncode == 0:
-            time.sleep(1)
-            found = any('OPSTcontroller.exe' in line for line in os.popen('tasklist /FI "IMAGENAME eq OPSTcontroller.exe" /NH').read().splitlines())
-            if found:
-                log_event("NSudo", "成功", "已通过 NSudo(SYSTEM) 发起提权", "")
+        try:
+            proc = _run(args, cwd=RUNTIME_DIR, env=env, capture_output=True, text=True, timeout=20)
+            if proc.returncode == 0:
+                if _wait_nsudo_new_instance():
+                    log_event("NSudo", "成功", "已观察到新的 SYSTEM 实例", "")
+                    return True
+            log_event("NSudo", "失败", "NSudo SYSTEM 提权未观察到新实例", "")
+        except subprocess.TimeoutExpired:
+            if _wait_nsudo_new_instance():
+                log_event("NSudo", "成功", "已观察到新的 SYSTEM 实例（NSudo 曾超时）", "")
                 return True
-        log_event("NSudo", "失败", "NSudo SYSTEM 提权未成功发起新实例", "")
+            log_event("NSudo", "失败", "NSudo SYSTEM 提权超时且未观察到新实例", "")
         return False
     except Exception:
         return False
@@ -2515,6 +2890,7 @@ def enable_all_privileges():
 
 __all__ = [
     'HKCU_REMAPPED',
+    'hkcu_is_remapped',
     'hkcu_interactive_handle',
     '_ACCESS_SYSTEM_SECURITY',
     '_AdjustTokenPrivileges',

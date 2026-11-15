@@ -21,6 +21,8 @@ import traceback
 import re
 import io
 import base64
+import hmac
+import hashlib
 from ctypes import wintypes
 from tkinter import filedialog
 from datetime import datetime
@@ -134,11 +136,17 @@ def _run(cmd, **kwargs):
     """运行外部命令，完全隐藏窗口"""
     kwargs.setdefault('startupinfo', _HIDDEN_SI)
     kwargs.setdefault('creationflags', _CREATE_NO_WINDOW)
-    # text 模式下统一按 UTF-8 + 替换符解码：
-    # 中文系统命令输出常为 ANSI/GBK，严格 UTF-8 会在读取线程抛 UnicodeDecodeError。
-    # 替换符不影响 ASCII 关键串（如进程名）的匹配。
+    # 修复(2026-11-15)：Windows 中文系统的 tasklist/reg/sc 输出是 ANSI(GBK)，
+    # 原实现强按 UTF-8 解码 → 中文进程名、注册表值全变替换符乱码（日志与
+    # "谁改了什么"展示可读性受损）。改为按系统 ANSI 代码页解码；ASCII 关键串
+    # （进程名、键名）不受影响，解码失败仍以替换符兜底不抛异常。
     if kwargs.get('text', False) and 'encoding' not in kwargs:
-        kwargs['encoding'] = 'utf-8'
+        try:
+            import locale
+            _enc = locale.getpreferredencoding(False) or 'utf-8'
+        except Exception:
+            _enc = 'utf-8'
+        kwargs['encoding'] = _enc
         kwargs.setdefault('errors', 'replace')
     return subprocess.run(cmd, **kwargs)
 
@@ -183,19 +191,28 @@ else:
     APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
-RUNTIME_DIR = os.path.join(APP_DIR, "runtime")
+def _ensure_dir(path, name):
+    """模块级建目录，失败时回退到用户可写目录（修复 2026-11-15）。
+    原实现在 import 阶段直接 os.makedirs，程序放在 Program Files 等只读
+    位置时抛 PermissionError，启动即崩且没有任何提示。"""
+    try:
+        os.makedirs(path, exist_ok=True)
+        return path
+    except Exception:
+        try:
+            _fb = os.path.join(tempfile.gettempdir(), "OPST_" + name)
+            os.makedirs(_fb, exist_ok=True)
+            return _fb
+        except Exception:
+            return path
 
 
-USERDATA_DIR = os.path.join(APP_DIR, "userdata")
+RUNTIME_DIR = _ensure_dir(os.path.join(APP_DIR, "runtime"), "runtime")
+
+USERDATA_DIR = _ensure_dir(os.path.join(APP_DIR, "userdata"), "userdata")
 
 
 NSUDO_ROOT = os.environ.get("OPST_NSudo_PATH", "") or RUNTIME_DIR
-
-
-os.makedirs(RUNTIME_DIR, exist_ok=True)
-
-
-os.makedirs(USERDATA_DIR, exist_ok=True)
 
 
 BASELINE_FILE = os.path.join(USERDATA_DIR, "baseline.json")
@@ -211,6 +228,225 @@ CONFIG_FILE = os.path.join(USERDATA_DIR, "config.json")
 
 
 PROGRAM_NAMES_FILE = os.path.join(USERDATA_DIR, "program_names.json")
+
+
+# === 修复(缺陷#5/F1)：userdata 完整性校验与恢复路径白名单 ===
+# 攻击面：同用户本地攻击者改写 baseline/config/process_blacklist/program_names，
+# 可致检测失明，甚至把 Run 键等任意路径塞进 baseline 借工具的 TI 令牌写出（提权链）。
+INTEGRITY_MANIFEST_FILE = os.path.join(USERDATA_DIR, "userdata_integrity.json")
+
+# 恢复/写回允许的注册表前缀（路径白名单）——即使完整性校验被绕过，也写不出白名单外
+BASELINE_ALLOWED_UC_PREFIX = r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts"
+
+
+def _integrity_key():
+    """派生 userdata 完整性密钥（机器 GUID + 固定盐）。
+
+    修复(2026-11-14 P0-2)：原先密钥里混入 os.environ["USERNAME"]，导致同一台机器
+    上"普通用户进程 / NSudo TI 进程 / SYSTEM 进程"算出的 HMAC 各不相同：
+    主进程以 TI 写盘签名，子进程用普通用户身份复核时必然不匹配 → 每次启动都
+    报"userdata 被改动"并清空基准（实测桌面版 baseline.json 大小与清单一致，
+    但 HMAC 在 TXZDMM / SYSTEM / 空 三种身份下都不匹配）。密钥必须与进程身份无关，
+    只保留机器级信息。
+
+    说明：HMAC 用于检测意外损坏/明显篡改并在加载时告警；密钥可从本机派生，
+    不能防"能读文件就能算 HMAC"的同用户攻击者，真正的防线是
+    is_baseline_path_allowed 路径白名单（阻止借 TI 令牌写 Run 键等任意位置）。"""
+    try:
+        _k = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"SOFTWARE\Microsoft\Cryptography")
+        try:
+            machine_guid = winreg.QueryValueEx(_k, "MachineGuid")[0]
+        finally:
+            winreg.CloseKey(_k)
+    except Exception:
+        machine_guid = "OPST-default-guid"
+    return ("OPSTController::userdata::integrity::v2::"
+            + str(machine_guid)).encode("utf-8")
+
+
+def sign_userdata_file(filename):
+    """对 userdata 数据文件计算 HMAC-SHA256 并写入清单（原子替换）。
+    返回 True/False。"""
+    try:
+        with open(filename, 'rb') as _f:
+            _data = _f.read()
+        _digest = hmac.new(_integrity_key(), _data, hashlib.sha256).hexdigest()
+        manifest = {}
+        if os.path.exists(INTEGRITY_MANIFEST_FILE):
+            try:
+                with open(INTEGRITY_MANIFEST_FILE, 'r', encoding='utf-8') as _f:
+                    manifest = json.load(_f)
+            except Exception:
+                manifest = {}
+        manifest[os.path.basename(filename)] = {"hmac": _digest, "size": len(_data)}
+        _tmp = INTEGRITY_MANIFEST_FILE + ".tmp"
+        with open(_tmp, 'w', encoding='utf-8') as _f:
+            json.dump(manifest, _f, ensure_ascii=False, indent=2)
+        os.replace(_tmp, INTEGRITY_MANIFEST_FILE)
+        return True
+    except Exception:
+        return False
+
+
+def verify_userdata_file(filename):
+    """校验 userdata 数据文件 HMAC。
+    返回 True(通过) / False(清单有记录但校验失败=文件被改动) /
+    None(无清单记录或清单损坏=未受保护/首次运行，不告警)。"""
+    try:
+        with open(filename, 'rb') as _f:
+            _data = _f.read()
+        if not os.path.exists(INTEGRITY_MANIFEST_FILE):
+            return None
+        with open(INTEGRITY_MANIFEST_FILE, 'r', encoding='utf-8') as _f:
+            manifest = json.load(_f)
+        _rec = manifest.get(os.path.basename(filename))
+        if not _rec:
+            return None
+        _digest = hmac.new(_integrity_key(), _data, hashlib.sha256).hexdigest()
+        return hmac.compare_digest(_digest, str(_rec.get("hmac", "")))
+    except Exception:
+        return None
+
+
+def _is_ext_segment(seg):
+    """扩展名形态：.7z / .json / .tar.gz 这类纯扩展名段（不含反斜杠/空格）。
+    注册表里真实存在 .bc! 这类带标点的扩展名，不能只允许字母数字。"""
+    if not seg or not seg.startswith("."):
+        return False
+    body = seg[1:]
+    if not body or len(body) > 40:
+        return False
+    return all(ch.isalnum() or ch in "._+-!#$%&()~@'{}[]" for ch in body)
+
+
+def _is_progid_segment(seg):
+    """ProgId 形态：WinRAR / MSEdgeHTM / Ex:Phiedit v4.5（单段、无路径分隔符）"""
+    if not seg or len(seg) > 120 or ".." in seg:
+        return False
+    if seg.strip() != seg:
+        return False
+    return all(ch.isalnum() or ch in "._+- :{}()[]&!'" for ch in seg)
+
+
+def _is_clsid_segment(seg):
+    """CLSID 形态：{9E56BE61-C50F-11CF-9A2C-00A0C90A90CE}"""
+    if not seg or len(seg) > 80:
+        return False
+    return all(ch.isalnum() or ch in "{}_-" for ch in seg)
+
+
+def is_baseline_path_allowed(root, path):
+    """恢复/写回路径白名单（修复F1提权链）：只允许文件关联保护相关的注册表位置。
+    攻击者篡改 baseline.json 塞入 Run 键等任意路径时，即使完整性校验被绕过
+    也写不出去（借 TI 令牌写任意注册表=持久化提权链）。
+
+    修复(2026-11-14 P0-1)：原实现要求所有路径都以 software\\classes\\ 开头，
+    但 HKCR 下的扩展名项路径就是扩展名本身（".7z"），于是程序自己写的每一份
+    快照（918 项）在加载时都被判"非法路径"整条丢弃 → 基准恒为空 →
+    每次启动都退化成"首次运行校准基准"，"备份当前"保存后重启即失效。
+    改为按"允许的四种路径形态"校验（HKCR 没有 Software\\Classes 前缀）：
+      1) <扩展名>
+      2) <扩展名>\\shell\\open\\command
+      3) <ProgId>\\shell\\open\\command（含 Applications\\foo.exe\\shell\\open\\command）
+      4) HKCU 下 ...\\FileExts\\<扩展名>\\UserChoice
+    其余（Run / Services / Policies / 任意多层路径）一律拒绝。"""
+    if not path:
+        return False
+    p = str(path).replace("/", "\\").strip("\\")
+    p_l = p.lower()
+    if not p or ".." in p_l:
+        return False
+
+    _root_name = ""
+    try:
+        _root_name = str(getattr(root, "name", root)).lower()
+    except Exception:
+        pass
+    # TI/SYSTEM 下 HKCU 会重映射为 HKEY_USERS\\<SID> 句柄。该句柄既不等于
+    # winreg.HKEY_CURRENT_USER，也不一定有可读的 name 属性；但 privilege
+    # 会同步更新共享 ROOT_NAME_MAP。先用句柄映射识别根，否则合法的
+    # HKCU\\Software\\Classes\\<ProgId>\\shell\\open\\command 会被误拒。
+    try:
+        _mapped_name = ROOT_NAME_MAP.get(int(root), "").lower()
+        if _mapped_name:
+            _root_name = _mapped_name
+    except (TypeError, ValueError, OSError):
+        pass
+
+    _is_hkcr = ("hkcr" in _root_name
+                or _root_name in ("hkey_classes_root",)
+                or root in (winreg.HKEY_CLASSES_ROOT,))
+    _is_hkcu = ("hkcu" in _root_name
+                or _root_name.startswith("hkey_users")
+                or root in (winreg.HKEY_CURRENT_USER,))
+    _is_hklm = ("hklm" in _root_name
+                or _root_name in ("hkey_local_machine",)
+                or root in (winreg.HKEY_LOCAL_MACHINE,))
+    if not (_is_hkcr or _is_hkcu or _is_hklm):
+        return False
+
+    # 形态 4：UserChoice（只允许 HKCU 蜂巢）
+    _uc_prefix = BASELINE_ALLOWED_UC_PREFIX.lower()
+    if p_l.startswith(_uc_prefix + "\\"):
+        if not _is_hkcu:
+            return False
+        _rest = p_l[len(_uc_prefix) + 1:].split("\\")
+        return (len(_rest) == 2 and _is_ext_segment(_rest[0])
+                and _rest[1] == "userchoice")
+
+    if p_l.startswith("software\\classes\\"):
+        p_l = p_l[len("software\\classes\\"):]
+    elif not _is_hkcr:
+        # HKCU/HKLM 下的关联项必须位于 Software\\Classes 之内
+        return False
+
+    parts = p_l.split("\\")
+    if len(parts) == 1:
+        # 形态 1：HKCR\\.7z 及 HKCU/HKLM\\Software\\Classes\\.7z
+        return _is_ext_segment(parts[0])
+    if (len(parts) == 4 and parts[1] == "shell"
+            and parts[2] == "open" and parts[3] == "command"):
+        # 形态 2/3：<扩展名|ProgId>\\shell\\open\\command
+        return _is_ext_segment(parts[0]) or _is_progid_segment(parts[0])
+    if (len(parts) == 5 and parts[0] == "applications"
+            and parts[2] == "shell" and parts[3] == "open"
+            and parts[4] == "command"):
+        return parts[1].lower().endswith(".exe") and _is_progid_segment(parts[1])
+    # 形态 5：CLSID\{GUID}\shell\open\command —— 桌面快捷方式/邮件/文档等
+    # 真实系统关联会通过 CLSID 指向命令（.desklink/.mydocs/.mapimail 等）
+    if (len(parts) == 5 and parts[0] == "clsid"
+            and parts[2] == "shell" and parts[3] == "open"
+            and parts[4] == "command"):
+        return _is_clsid_segment(parts[1])
+    return False
+
+
+def filter_baseline_items(baseline_data):
+    """修复(缺陷#5/F1)：加载/导入基准时过滤非法路径项（Run 键等），
+    返回 (过滤后数据, 被过滤条目数)。不抛出异常，保证启动不被坏数据阻断。"""
+    if not isinstance(baseline_data, dict):
+        return baseline_data, 0
+    dropped = 0
+    out = {}
+    for ext, item in baseline_data.items():
+        if isinstance(item, dict):
+            bad = False
+            for _field in ("hkcr_ext", "hkcu_ext", "hklm_ext",
+                           "hkcr_command", "hkcu_command", "hklm_command"):
+                _bl = item.get(_field)
+                if not isinstance(_bl, dict):
+                    continue
+                _root = _bl.get("root")
+                _path = _bl.get("path")
+                if _root and _path and not is_baseline_path_allowed(_root, _path):
+                    bad = True
+                    break
+            if bad:
+                dropped += 1
+                continue
+        out[ext] = item
+    return out, dropped
 
 
 MAX_HISTORY_VERSIONS = 5
@@ -466,6 +702,7 @@ __all__ = [
     'APP_VERSION',
     'AUDIT_LEVELS',
     'AUTOSTART_KEY',
+    'BASELINE_ALLOWED_UC_PREFIX',
     'BASELINE_FILE',
     'BOOL',
     'CONFIG_FILE',
@@ -481,6 +718,7 @@ __all__ = [
     'HKEY_USERS',
     'HKLM',
     'INFINITE',
+    'INTEGRITY_MANIFEST_FILE',
     'KEY_ALL_ACCESS_64',
     'KEY_NOTIFY',
     'KEY_READ_64',
@@ -519,12 +757,17 @@ __all__ = [
     '_SafeRotatingFileHandler',
     '_WaitForSingleObject',
     '_final_exit',
+    '_integrity_key',
     '_popen',
     '_run',
     '_safe_filedialog_dir',
     'advapi32',
+    'filter_baseline_items',
+    'is_baseline_path_allowed',
     'kernel32',
     'log_event',
     'logger',
     'setup_logger',
+    'sign_userdata_file',
+    'verify_userdata_file',
 ]

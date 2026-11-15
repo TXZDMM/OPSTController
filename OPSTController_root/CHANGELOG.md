@@ -4,6 +4,54 @@
 
 ## 0.8.1 — 当前版本
 
+### 2026-11-14 UserChoice 恢复回退修复
+
+- 修复：针对 UserChoice Hash 可写入/读回但不被 Windows Shell 接受的问题，`handle_uc_hash_expiry` 不再忽略写入、删除和校验结果，不再用“Hash 非空”作为成功依据；改为将基准类关联写入 HKCR、清除交互用户的扩展名默认覆盖并删除 UserChoice，逐项回读确认后才将基准的 UserChoice 置空并记“系统回退已验证”。无可用基准 ProgId、写入/删除失败、键值残留或回读不确定均返回失败并保留原基准。此路径明确表示回退到系统类关联，不表示恢复原用户选择；Shell/用户视角校验发现未采纳时，调用方也会传播回退失败，不再误报恢复成功。
+- 测试：新增隔离 mock 回归，验证成功时的核验与基准更新、写入失败保留基准、UserChoice 值残留时不得报告成功，以及调用方必须报告回退失败；当前套件 17 项通过。未在真实用户配置下做端到端 Shell/TI 验收，不能将本次结果描述为发行版完整验证。
+
+### 2026-10-17 深度重检修复（依据 REPORT 目录 4 份报告，逐项编号）
+
+- 修复(P0/缺陷#12/F8c)：注册表 ACL 锁 SDDL 合法化——原 `(D;;SD;;;BU)(D;;SD;;;BA)` 的 "SD" 令牌在 Windows SDK SDDL 解析中语义为空/仅 DELETE，两条 Deny 实际拒绝空集。改为显式拒绝 KEY_WRITE(0x00020006) 且置于 Allow 之前（Deny 优先），并保留 System 完整性标签 `S:(ML;;NW;;;S-1-16-16384)`；解锁同时以空 SACL 清除残留完整性标签（修复 B1）
+- 修复(缺陷#10/F6)：PowerShell 路径单引号转义——`set_registry_integrity_label` 等拼接 PS 命令的路径经 `_safe_ps_single_quote`（`'`→`''`）转义，堵住含引号路径注入
+- 修复(缺陷#14/F9)：命名对象受限 DACL——互斥体/退出事件/显示事件改用受限安全属性（仅 SYSTEM/管理员/TI/当前用户），拒绝低完整性进程伪造事件；`create_single_instance_mutex` 空句柄（非"已存在"）明确告警并降级单实例保护（修复 B9）
+- 修复(缺陷#16/F10)：按映像名误杀——`_force_kill_all_opst` 与 `_kill_opst_except_self` 先 `QueryFullProcessImageNameW` 校验完整路径等于本程序目录才杀，同名良性程序不误杀（修复 B3）
+- 修复(缺陷#9/B7)：NSudo 零完整性——新增 `_verify_nsudo_integrity`（MZ 头 + 固定 SHA-256 + 关联 DLL 校验），`_find_nsudo_exe` 候选先校验后启用；4 件 NSudo 哈希已实测核对 RELEASE runtime 全部一致
+- 修复(缺陷#2/#3)：Shell 采纳校验闭环——恢复后 `AssocQueryStringW(ASSOCSTR_EXECUTABLE)` 与基线 ProgId 解析 exe 路径比对，未采纳转 Hash 降级；`_recover_with_verify` 独立进程交互用户二次检测升级为决策源（未通过→降级、通过→confirmed、未知→unknown），恢复成功日志带"用户视角"诚实后缀（A3/A7）
+- 修复(缺陷#4)：吸收无过期永久盲区——监控循环吸收增加 ABSORB_MAX_AGE=180s 年龄超限弹出；锁定/持续/批量短路路径接入 `_maybe_degrade_only_uc` 降级闭环，不再静默吸收
+- 修复(缺陷#5)：userdata 零完整性——新增 HMAC-SHA256 `sign_userdata_file`/`verify_userdata_file`（密钥 MachineGuid+USERNAME+固定盐），baseline/config/黑名单/历史文件加载校验、保存签名；`filter_baseline_items`/`is_baseline_path_allowed` 过滤非法路径项（Run 键等提权链），恢复写前白名单校验（F1）
+- 修复(缺陷#6)：白名单 ProgId 命名伪造——自动放行改用 `_tamperer_autoallow_name` 整词校验（关键词两侧必须为分隔符），AppX 动态 ProgId（含"!"激活格式）一律不放行
+- 修复(缺陷#7)：嫁祸打击——`find_suspects` 对命中 ProgId 指向 SystemRoot 目录的系统路径跳过并记日志；黑名单/历史文件加载加完整性校验
+- 修复(缺陷#8)：弹窗同意 TOCTOU——on_consent/on_forever 点击时重读当前值，与弹窗展示不一致则本次同意不生效（不固化基准/不白名单化/不解除锁）
+- 修复(缺陷#11/F7)：启动扫荡残留锁——监控启动 `_scan_and_unlock_stale_locks()` 解除上次运行残留 ACL 锁
+- 修复(缺陷#21)：启动扫荡豁免边界——基线 UserChoice=None 且当前为系统默认时视为合法更改跳过
+- 修复(缺陷#22 兜底/⑤b)：进程黑名单持久化——`_save`/加载重构 `{"history","suspect_count"}` 同文件持久化，计数变更即保存
+- 修复(P0/Q1/C1-C7/Q5/Q6/Q7)：UI 层——`from ui.dialogs import *` + 模块级导入自检（P0）；锁定/解锁/修复改用 `_get_prog_id_from_baseline` 从快照取 ProgId（Q1）；配置备份恢复按 `userdata/` 前缀逐条映射写入（C1）、补黑名单文件（C2）、导入导出走真实数据源并同步运行时（C3）、强度持久化（C4）、Spinbox 键入保存（C5）、首启导入复用严格校验（C6）、解压配额+路径白名单（C7）；跨线程 Tk 调度（C8 主体）；白名单自动放行整词校验
+- 修复(A2)：TI 下 HKCU 重映射——裸 `reg_*(HKCU,...)` 7 处改 `hkcu_interactive_handle()`；`_verify_hkcu_mapping` 读 Volatile Environment USERNAME（消除 30 秒误报重映射）
+- 修复(A1/A5/A6/A8/A9)：`PersistentTracker.record_change` 去除提前入批量集合；非 UserChoice 载体值删除补报 invalid_association；`_values_equal` 类型比对；监控主循环 `_run_inner` + 外层 try/finally 保证异常退出也解锁收尾、周期任务异常隔离；阈值文档与常量同步
+- 修复(B2/B4/B5/B6)：自动解锁失败保留重试状态（`retry_lock` 30s 重试）；`terminate_process` 验证进程实际退出；ctypes 完整签名；处置前 `_verify_pid_path` 复核 PID 映像路径
+- 修复(A4)：`create_baseline` 事务式成功条件——快照有错误或结果为空时保留旧基准、不标记 initialized，避免不完整结果覆盖有效保护集
+- 修复(C9-C13)：发布流程——release.py 默认探测桌面构建产物（C9）、`_internal`/文档/停止脚本缺失硬性失败、userdata 模板结构校验、zip CRC 核验（C10/C11）；Toast 回调异常落日志不再静默吞（C13）
+- 验证：9 个改动文件 `py_compile` 全部通过；非 GUI 模块 import 冒烟通过；star-import 可见性扫描修复 engine `__all__` 缺失导出；HMAC 签名/篡改检测、路径白名单、整词识别、PS 转义、SDDL 转换（锁/解锁）、NSudo 4 件哈希实测全部通过
+
+### 2026-10-17 用户反馈四项 UI/提权修复
+
+- 修复(主界面滚动)：状态页移除整页滚动容器，改为固定填满布局（内容随窗口伸缩、占满即止），日志多时仅保护输出框内部滚动；输出框高度 26→14 行，默认窗口内不再出现整页滚动条
+- 修复(提权)：`elevate_via_nsudo` / `elevate_via_nsudo_system_only` 提权成功判定从「同名进程存在」改为 `_wait_nsudo_new_instance` 轮询「出现与当前 PID 不同的新实例」（旧逻辑当前实例自身在 tasklist 恒命中，NSudo 实际失败也误判成功→杀掉当前实例且无新窗口）；NSudo 超时同样改为等待新实例后再定成败
+- 修复(白名单)：设置页删除手动输入框；「添加」改为「添加（从文件选择）」——系统文件对话框选择 .exe/.lnk/.bat/.cmd/.url，.lnk 经 WScript.Shell 解析目标程序（单引号转义防注入），文件名经识别库反查友好名显示（识别不到回退进程名）；「从程序/进程选择」保留原程序选择器；自动放行新增 exe 路径匹配（ProgId 命令解析出的可执行文件名/stem 命中白名单即放行，基于真实路径天然防伪造）
+- 修复(首启向导)：运行环境检测对话框改为可滚动列表（识别出再多程序也不撑爆窗口），窗口 460x430→560x600，「继续」按钮固定底部可见；SetupDialog 520x480→640x600，新增「跳过（暂不校准，稍后在设置中建立）」按钮（返回 skip，主窗口继续启动）；DefaultOptionDialog 420x280→500x360
+- 修复(识别库)：`_generate_default_program_names` 删除全部驱动/显卡/硬件品牌类条目（驱动精灵/驱动人生/驱动总裁/360驱动大师/腾讯驱动/显卡驱动/NVIDIA/GeForce/AMD/Adrenalin/Intel/雷蛇/罗技/赛睿/海盗船/外星人/华硕/微星/技嘉/七彩虹/影驰/索泰/映泰/铭瑄/昂达/精粤 等），同步过滤已存在的 userdata/program_names.json（删 45 条）并重新 HMAC 签名
+- 修复(按钮文案)：状态页底部操作栏「全局锁定」按钮改为「停止保护」（绑定停止监控；全局锁定/解除保留在「异常修复」工具面板）
+- 验证：9 个改动文件 `py_compile` + import 冒烟通过；识别库无驱动残留、program_names.json 签名有效、.lnk→exe 友好名解析（chrome.exe→Chrome浏览器）、白名单 exe 名命中/未命中、ProgId 解析路径全部定向测试通过
+
+### 2026-10-17 第二轮全面检查：提权/保护异常专项修复
+
+- 修复(提权-静默退出)：`run_as_admin` 改为返回是否发起成功（ShellExecuteW 返回值 >32 判定）；`main.py` 提权分流重构——管理员提权被 UAC 取消/失败时**不再无脑 `_final_exit(0)`**（原行为=用户「双击没反应」），改为以当前真实权限继续启动、如实显示失败原因与降级权限；互斥体句柄为 None（创建失败降级）时 CloseHandle 全部加 `if mutex:` 保护
+- 修复(权限判定)：`get_real_permission_detail` 收紧 TI 判定——删除 `startswith("S-1-5-80-")` 全服务账户误判分支（LocalService/NetworkService/任意服务 SID 均以 S-1-5-80 开头，原逻辑会把它们全部标成 TI），仅 TrustedInstaller SID 前缀 `S-1-5-80-956008885-` 判 TI
+- 修复(保护-停止竞争)：`_stop_protection` join 3 秒超时（恢复验证会派发交互子进程，最长约 10 秒）后继续等待至约 13 秒；仍未退出则保持引用、禁止重复启动——**杜绝旧线程未退出就新建监控线程的双线程并发扫描/恢复**
+- 修复(保护-看门狗重启)：`_restart_monitor` 同样处理 join 超时（旧实例未退出不得新建）；**补传 `process_enforcer=self.process_enforcer`**（此前缺失导致看门狗重启后的监控线程与设置页黑名单实例不同步）
+- 新增回归测试：`tests/test_regression.py` 13 项（unittest，无第三方依赖）——权限判定形状与 TI 不误报、锁/解锁 SDDL 真实解析、HMAC 签名/篡改检测、program_names.json 签名与无驱动、识别库无驱动、exe 友好名反查、白名单 exe 命中/未命中、锁重试/自动解锁/高频观察状态机、NSudo 新实例判定解析
+- 验证：10 个文件 `py_compile` 全过；import 冒烟通过；`python -W error::ResourceWarning -m unittest tests.test_regression` → 13 项全过（0 警告）；重建测试版并核对（exe 大小、文件数、runtime NSudo 4 件哈希全匹配）
+
 - 修复：UserChoice 篡改检测/恢复闭环（10-17 实锤：迅雷 xmp 批量植入 26 个扩展名→备份后仍报→静默恢复假成功→监控卡死重启循环）——①**视角统一**：新增 `hkcu_interactive_handle()`，engine 检测/恢复 UserChoice 一律用交互用户句柄（TI 重映射后 star import 的 HKCU 常量仍指向 SYSTEM 的 .DEFAULT，读不到用户 FileExts，导致 UserChoice 篡改永远漏报、只报附属 new_progid_command）；②**盲区检测**：基线 UserChoice read_ok=False（快照读不到）时不再跳过检测，当前出现 UserChoice 值即报"从无到有"劫持；③**盲区恢复**：基线不可信时不再"跳过恢复"，改为直接删除当前劫持 UserChoice 键回退 HKCR 基准（规避 Hash 写回无效）；④**new_progid_command 真正恢复**：删除新 ProgId（xmp.*）的 shell\open\command 命令值，不再"随ProgId恢复失效"跳过（该差异永不消除→循环）；⑤**验证提速**：verify_points [0.3,1.5,3.0]→[0.2,0.8]、批量静默恢复 max_retries 5→3，防止批量恢复串行验证拖死监控线程（30 秒无响应自动重启）
 - 修复：Shell 实际采纳校验修正——`AssocQueryStringW` 的 ASSOCSTR 常量由 9(DDEAPPLICATION，返回应用短名如 NOTEPAD/PotPlayerMini64) 改为 2(ASSOCSTR_EXECUTABLE，返回实际可执行文件路径)，并与基线 ProgId 解析出的 exe 路径（`progid_to_path` + `expandvars` 展开环境变量）比对：相等=通过保持、不等=未采纳转降级、期望无 exe 路径=无法判定不降级。消除 .amv 等"实际=PotPlayerMini64 期望=PotPlayerMini64.amv"形态不同导致的误判"未采纳"而误删有效关联（实测 .txt/.amv 均正确通过）
 - 修复：批量篡改重复触发——同一 ProgId/虚拟分组首次判定后（record_change 已写入 `_batch_progids`），后续进入的扩展名不再重复完整批量流程（弹窗/全位置强锁定/进程打击/加时），改为静默恢复并记日志；实测启动后 xmp 批量植入 26 个扩展名：首轮处理后 .ram/.rmvb/.rpm/.rt/.smi 等全部走"批量分组已处理,静默恢复"，Shell 校验全部通过，无重复弹窗
