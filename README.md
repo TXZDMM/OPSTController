@@ -3,6 +3,12 @@
 **阻止第三方软件私自篡改文件扩展名默认打开方式**
 **Prevent third-party software from hijacking file extension default associations**
 
+> ## ⚠ 当前版本有巨大缺陷，请勿下载、请勿使用
+>
+> 0.8.2 仍存在已确认的严重问题：会被 Windows 判定挂起并强杀（`Application Hang` ID 1002）、检测与恢复互相打架形成“同意后反复弹窗”的循环、备份基准可能吸收不掉差异、界面曾露出原始注册表值。
+> **不要下载任何二进制包**，也不要拿它去保护真实机器。仅建议阅读源码。
+> 缺陷说明与存档：[v0.8.2-defective](https://github.com/TXZDMM/OPSTController/releases/tag/v0.8.2-defective)（该 Release 不提供任何附件）。
+
 > **开发说明**：本项目由 AI 辅助完成。源码逻辑与实现由作者完成，AI 提供知识与代码片段，并参与代码整理、修错与注释（本说明为如实披露，非免责）。
 
 ---
