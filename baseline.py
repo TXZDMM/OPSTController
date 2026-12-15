@@ -4,6 +4,7 @@
 # （由 extension_protector.py 保守拆分而来；本模块为自动生成分层文件）
 import winreg
 import json
+import copy
 import os
 import sys
 import time
@@ -1262,15 +1263,66 @@ def fill_unrecorded_baseline_fields(data, snapshot_fn=None, log=None):
     return filled
 
 
+def validate_baseline_data(data):
+    """导入基准的结构校验；路径安全过滤由 filter_baseline_items 另行执行。"""
+    if not isinstance(data, dict) or not data:
+        raise ValueError("文件格式不正确：不是有效的基准数据。")
+    required_keys = {"root", "path", "name", "value", "type"}
+    for ext, items in data.items():
+        if not isinstance(ext, str) or not ext.startswith("."):
+            raise ValueError(f"文件格式不正确：扩展名'{ext}'无效。")
+        if not isinstance(items, dict) or "hkcr_ext" not in items:
+            raise ValueError(f"文件格式不正确：{ext}缺少hkcr_ext项。")
+        for item_key, item_val in items.items():
+            if not isinstance(item_val, dict) or not required_keys.issubset(item_val):
+                raise ValueError(f"文件格式不正确：{ext}的{item_key}项字段缺失。")
+    return len(data)
+
+
+def _sanitize_publisher_list(value):
+    """只保留 40 位十六进制证书 SHA-1 指纹，去重并转大写。"""
+    out = []
+    seen = set()
+    if isinstance(value, str):
+        value = [value]
+    for item in value or []:
+        try:
+            s = str(item or "").strip().replace(" ", "").replace(":", "").upper()
+        except Exception:
+            continue
+        if len(s) != 40 or any(ch not in "0123456789ABCDEF" for ch in s):
+            continue
+        if s in seen:
+            continue
+        seen.add(s)
+        out.append(s)
+    return out
+
+
 class BaselineManager:
     def __init__(self):
         self.baseline = {}
         self.config = {}
-        self._lock = threading.Lock()
+        # P2-1：UI 线程的 save_settings 与监控线程的 _record_lock_journal
+        # 都会原地改 self.config。必须是可重入锁，否则 save_settings 持有
+        # 锁后再调用 save_config 会自锁死。
+        self._lock = threading.RLock()
         self._ensure_dirs()
         self.load()
+
     def _ensure_dirs(self):
-        os.makedirs(HISTORY_DIR, exist_ok=True)
+        # P2-4：机器级目录在 ProgramData；标准用户可能没有写权限。
+        # 这里不静默回退 TEMP，只记录明确错误，让后续保存/建基准失败时
+        # 由调用方显示；否则 BaselineManager() 构造阶段直接抛异常，程序无提示退出。
+        self._data_dir_error = None
+        try:
+            os.makedirs(HISTORY_DIR, exist_ok=True)
+        except Exception as _e:
+            self._data_dir_error = str(_e)
+            try:
+                logger.error("机器级数据目录不可写 %s: %s", HISTORY_DIR, _e)
+            except Exception:
+                pass
 
     def load(self):
         with self._lock:
@@ -1290,6 +1342,12 @@ class BaselineManager:
                         self._integrity_healed = True
                     with open(BASELINE_FILE, 'r', encoding='utf-8') as f:
                         self.baseline = json.load(f)
+                    if not isinstance(self.baseline, dict):
+                        # 顶层不是对象的文件无法按扩展名索引：此前会把非 dict 直接
+                        # 赋给 self.baseline，后续 filter/.keys() 抛 AttributeError 且
+                        # 不在下面的 except 覆盖范围，整个程序启动即崩。
+                        logger.error("baseline.json 顶层不是对象，按空基准处理（原文件保留）")
+                        self.baseline = {}
                     # 修复(缺陷#5/F1)：过滤非法路径项（Run 键等任意路径），
                     # 阻止篡改基准借 TI 令牌写出白名单外注册表位置
                     _filtered, _dropped = filter_baseline_items(self.baseline)
@@ -1318,12 +1376,19 @@ class BaselineManager:
                         self._integrity_healed = True
                     with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
                         self.config = json.load(f)
+                    if not isinstance(self.config, dict):
+                        logger.error("config.json 顶层不是对象，按空配置处理（原文件保留）")
+                        self.config = {}
                     if _ic is False:
                         try:
                             sign_userdata_file(CONFIG_FILE)
                         except Exception:
                             pass
                 except (json.JSONDecodeError, OSError) as e:
+                    # 读不出来不能静默清空：config 里有锁定默认程序、白名单、
+                    # 打击强度等用户意图，清空后下次保存会把原文件永久覆盖。
+                    logger.error(f"加载配置失败，按空配置运行（原文件保留）: {e}")
+                    self._config_load_failed = True
                     self.config = {}
             # 初始化默认白名单配置
             if "whitelist_exts" not in self.config:
@@ -1335,11 +1400,77 @@ class BaselineManager:
                     "电脑管家", "Windows Defender", "金山毒霸", "瑞星杀毒"
                 ]
                 try:
-                    with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
-                        json.dump(self.config, f, ensure_ascii=False, indent=2)
+                    # 修复(2026-11-16)：这里原为直接 open('w') 覆盖写，写一半
+                    # 被杀/断电会留下截断的 config.json，下次启动 json 解析失败
+                    # 又把配置整体清空。改用与基准一致的原子写 + 签名。
+                    self._atomic_write_json(CONFIG_FILE, self.config)
                     sign_userdata_file(CONFIG_FILE)
                 except Exception:
                     pass
+            # P1-3 Authenticode：第三方发布者证书 SHA-1 指纹白名单。
+            # 空列表 = 只信 Microsoft 签名；写错的指纹直接忽略。
+            if "trusted_publishers" not in self.config:
+                self.config["trusted_publishers"] = []
+            else:
+                self.config["trusted_publishers"] = _sanitize_publisher_list(
+                    self.config.get("trusted_publishers"))
+            # P1-3：locked_defaults 是 TI 写回路径的输入，加载时必须校验目标
+            # 可执行文件/ProgId 的 open 命令，不能只校验路径形态。
+            self._sanitize_locked_defaults()
+
+    def _sanitize_locked_defaults(self):
+        """丢弃 locked_defaults 中不可信的目标（P1-3）。
+
+        攻击者只要改 config.json 的 `locked_defaults[".txt"]` 为一个用户目录
+        下的 exe，_recover_locked 就会以 TI 身份把它注册成机器级文件关联。
+        这里在加载时先剔除；运行期 _recover_locked/_reapply_locked_defaults
+        还会再校验一次，防止加载后内存被改。"""
+        locked = self.config.get("locked_defaults")
+        if not isinstance(locked, dict) or not locked:
+            return
+        try:
+            _hkcu = _hkcu()
+        except Exception:
+            _hkcu = HKCU
+        removed = []
+        for ext, target in list(locked.items()):
+            # 只在这里剔除"直接程序路径"型目标；ProgId 的可信性依赖其
+            # open 命令，必须等 HKCU 重映射完成后再由 _reapply_locked_defaults
+            # / _recover_locked 用交互用户句柄校验，避免 TI 启动早期把合法的
+            # 用户级 ProgId 误删。
+            try:
+                _t = str(target).strip()
+            except Exception:
+                _t = ""
+            if not (re.match(r'^[A-Za-z]:[\\/]', _t) or _t.startswith("\\\\")
+                    or os.path.isabs(_t)):
+                continue
+            try:
+                ok, why = is_safe_lock_target_value(
+                    target, hkcu_root=_hkcu,
+                    trusted_publishers=self.config.get("trusted_publishers", []))
+            except Exception as e:
+                ok, why = False, f"校验异常({e})"
+            if not ok:
+                removed.append((ext, target, why))
+                locked.pop(ext, None)
+        if not removed:
+            return
+        logger.error("locked_defaults 校验未通过 %d 项，已从内存配置移除：%s",
+                     len(removed),
+                     "; ".join(f"{e}={t!r}({w})" for e, t, w in removed[:8]))
+        try:
+            log_event("LOCK", "配置校验", "拒绝",
+                      f"移除 {len(removed)} 个不可信锁定目标："
+                      + ", ".join(str(e) for e, _t, _w in removed[:8]))
+        except Exception:
+            pass
+        try:
+            # 立即落盘，避免下次启动重复加载同一个恶意目标；失败也不影响
+            # 本次运行（内存中已移除）。
+            self.save_config()
+        except Exception:
+            pass
 
     @staticmethod
     def _atomic_write_json(path, data):
@@ -1360,31 +1491,107 @@ class BaselineManager:
         """写数据 + 签名，两者都成功才算保存成功。
         修复(2026-11-14 P0-2)：原实现忽略 sign_userdata_file 返回值，签名失败
         时数据已落盘而清单还是旧记录，下次启动必然判"被改动"。现在签名失败
-        会重试一次，并明确记录失败（不再静默）。"""
+        会重试一次，并明确记录失败（不再静默）。
+        修复(0.8.14)：改成「先写 .tmp → 按 .tmp 内容签名 → 成功后 os.replace」。
+        旧顺序是先替换正式文件再签名，签名失败时新数据已经落盘，调用方提示的
+        "保存失败、已回滚、重启后回退"并不成立（重启后读到的仍是新值）。"""
+        _tmp = path + ".tmp"
         try:
-            self._atomic_write_json(path, data)
-        except OSError as e:
-            logger.error(f"保存{what}失败: {e}")
+            _blob = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+            with open(_tmp, "wb") as f:
+                f.write(_blob)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
+        except Exception as e:
+            logger.error(f"保存{what}失败（写临时文件）: {e}")
+            try:
+                os.remove(_tmp)
+            except OSError:
+                pass
             return False
         for _attempt in (0, 1):
             try:
-                if sign_userdata_file(path):
-                    return True
+                if sign_userdata_bytes(path, _blob):
+                    try:
+                        os.replace(_tmp, path)
+                        return True
+                    except OSError as e:
+                        logger.error(f"保存{what}失败（替换正式文件）: {e}")
+                        break
             except Exception as e:
                 logger.error(f"签名{what}异常: {e}")
             if _attempt == 0:
                 time.sleep(0.15)
-        logger.error(f"保存{what}成功但完整性签名失败（清单未更新，"
-                     f"下次加载会告警并按自愈流程重新签名）：{path}")
+        try:
+            os.remove(_tmp)
+        except OSError:
+            pass
+        # 清单可能已被本次签名改成新内容的摘要，而正式文件仍是旧的：
+        # 按旧文件重签一次，避免下次启动把"旧文件"误判成篡改。
+        try:
+            sign_userdata_file(path)
+        except Exception:
+            pass
+        logger.error(f"保存{what}失败：新内容未落盘，磁盘保持旧状态（{path}）")
         return False
 
     def save(self):
         with self._lock:
             return self._save_signed(BASELINE_FILE, self.baseline, "基准")
 
-    def save_config(self):
+    def save_config(self, previous_config=None):
         with self._lock:
-            return self._save_signed(CONFIG_FILE, self.config, "配置")
+            if self._save_signed(CONFIG_FILE, self.config, "配置"):
+                return True
+            if previous_config is not None:
+                old_config = copy.deepcopy(previous_config)
+                self.config = old_config
+                if not self._save_signed(CONFIG_FILE, old_config, "配置回滚"):
+                    logger.error("配置保存失败且磁盘回滚失败，请检查 userdata 可写性")
+            return False
+
+    def _commit_baseline_state(self, new_baseline, new_config):
+        """成组提交基准与配置；失败时不把内存状态伪装成已生效。"""
+        with self._lock:
+            old_baseline = self.baseline
+            old_config = self.config
+            if not self._save_signed(BASELINE_FILE, new_baseline, "基准"):
+                self._save_signed(BASELINE_FILE, old_baseline, "基准回滚")
+                return False
+            if not self._save_signed(CONFIG_FILE, new_config, "配置"):
+                logger.error("基准或配置提交失败，开始回滚磁盘上的成组状态")
+                # 两个文件都必须尽力回滚；空基准同样是合法的旧状态，不能跳过。
+                rb = self._save_signed(BASELINE_FILE, old_baseline, "基准回滚")
+                rc = self._save_signed(CONFIG_FILE, old_config, "配置回滚")
+                if not (rb and rc):
+                    logger.error("成组状态回滚未完整成功；内存保持旧状态，重启前请修复 userdata 可写性/签名")
+                return False
+            self.baseline = new_baseline
+            self.config = new_config
+            return True
+
+    def import_baseline(self, data, mode="import"):
+        """严格过滤导入数据，并在完整保存成功后才切换到新基准。"""
+        validate_baseline_data(data)
+        filtered, dropped = filter_baseline_items(data)
+        if not filtered:
+            raise ValueError("导入失败：过滤后没有可保护的有效扩展名")
+        if dropped:
+            logger.warning(f"导入基准过滤非法条目 {dropped} 项")
+        new_config = copy.deepcopy(self.config)
+        new_config.update({
+            "initialized": True,
+            "baseline_mode": mode,
+            "baseline_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "extension_count": len(filtered),
+        })
+        self._push_history()
+        if not self._commit_baseline_state(filtered, new_config):
+            raise OSError("基准或配置保存失败，未切换到导入的基准")
+        return len(filtered), dropped
 
     def is_initialized(self):
         return bool(self.baseline) and self.config.get("initialized", False)
@@ -1406,6 +1613,7 @@ class BaselineManager:
         total = len(exts)
         new_baseline = {}
         errors = 0
+        skipped = []
         for i, ext in enumerate(exts):
             try:
                 _item = snapshot_extension(ext)
@@ -1420,6 +1628,8 @@ class BaselineManager:
                 new_baseline[ext] = _item
             except Exception as e:
                 errors += 1
+                if len(skipped) < 200:
+                    skipped.append({"ext": ext, "error": str(e)[:120]})
                 logger.error(f"快照扩展名 {ext} 失败: {e}")
             if progress_cb and (i % 50 == 0 or i == total - 1):
                 try:
@@ -1427,32 +1637,39 @@ class BaselineManager:
                 except Exception:
                     pass
 
-        # 修复(A4)：部分失败的事务式成功条件——快照有错误或结果过空时，
-        # 保留旧基准、不标记初始化完成，避免用不完整结果覆盖有效保护集
-        # （此前枚举失败退化为空列表也会保存并设置 initialized=True）
-        if errors > 0 or len(new_baseline) == 0:
-            _drop_reason = f"快照错误数={errors}" if errors > 0 else "快照结果为空"
-            logger.error(f"创建基准中止：{_drop_reason}，保留旧基准并标记未初始化")
+        # 审查 P1-05：不再"一个扩展名失败就整次中止"。只要成功项占绝大多数
+        # （失败不超过 1%）就保存可用部分，并把跳过项写进 config 供界面查看；
+        # 结果为空或失败比例过高才中止，避免用几乎不可用的快照覆盖有效保护集。
+        _fail_limit = max(1, int(total * 0.01)) if total else 0
+        if len(new_baseline) == 0 or errors > _fail_limit:
+            _drop_reason = f"快照错误数={errors}(上限{_fail_limit})" if errors > 0 else "快照结果为空"
+            logger.error(f"创建基准中止：{_drop_reason}，保留旧基准")
+            # 已有有效基准时，扫描失败不能把程序降级成“未初始化”并停掉保护。
+            if not self.baseline:
+                failed_config = copy.deepcopy(self.config)
+                failed_config.update({"initialized": False, "baseline_mode": mode,
+                                      "baseline_time": "", "extension_count": 0})
+                self._save_signed(CONFIG_FILE, failed_config, "配置")
             log_event("ALL", "创建基准", "失败",
-                      f"{_drop_reason}，保留旧基准（{len(self.baseline)}项），未标记初始化")
-            self.config["initialized"] = False
-            self.config["baseline_mode"] = mode
-            self.config["baseline_time"] = ""
-            self.config["extension_count"] = 0
-            self.save_config()
+                      f"{_drop_reason}，保留旧基准（{len(self.baseline)}项）")
             return 0
 
-        # 保存历史版本
         self._push_history()
-
-        with self._lock:
-            self.baseline = new_baseline
-        self.save()
-        self.config["initialized"] = True
-        self.config["baseline_mode"] = mode
-        self.config["baseline_time"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        self.config["extension_count"] = len(new_baseline)
-        self.save_config()
+        new_config = copy.deepcopy(self.config)
+        new_config.update({
+            "initialized": True,
+            "baseline_mode": mode,
+            "baseline_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "extension_count": len(new_baseline),
+            "baseline_skipped": skipped,
+        })
+        if not self._commit_baseline_state(new_baseline, new_config):
+            log_event("ALL", "创建基准", "失败", "基准或配置保存失败，旧状态保持不变")
+            return 0
+        if skipped:
+            log_event("ALL", "创建基准", "部分跳过",
+                      f"{len(skipped)} 个扩展名快照失败已跳过（上限 {_fail_limit}）: "
+                      + ", ".join(str(s.get("ext")) for s in skipped[:8]))
         # 基准重建后重新落实单扩展名锁定：删除UserChoice + HKCR默认=锁定应用，
         # 使锁定不受"以目前方式为基准"重建影响
         self._reapply_locked_defaults()
@@ -1464,21 +1681,56 @@ class BaselineManager:
         locked = self.config.get("locked_defaults", {}) or {}
         if not locked:
             return
+        # 修复(0.8.14)：原实现 HKCU 覆盖写失败被 except OSError: pass 吞掉后
+        # 仍 ok += 1，update_extension 的 False 也被丢弃 —— 结果是"用户级覆盖
+        # 遮蔽了 HKCR 写入（锁定实际不生效）"或"基准没同步（下轮扫描把锁当成
+        # 篡改再恢复回去）"，日志却报 ok/N 成功。现按真实结果三档统计。
         ok = 0
+        fail = 0
+        unsynced = 0
         for ext, progid in locked.items():
             try:
+                # P1-3：锁定目标来自 config，必须再次校验；否则改 config
+                # 就能让启动/重建流程把任意 exe/ProgId 写成机器级关联。
+                _safe_target, _why = is_safe_lock_target_value(
+                    progid, hkcu_root=_hkcu(),
+                    trusted_publishers=self.config.get("trusted_publishers", []))
+                if not _safe_target:
+                    fail += 1
+                    logger.error(f"重建基准后跳过不可信锁定目标 {ext}={progid!r}: {_why}")
+                    log_event("LOCK", "重建基准后重新锁定", "拒绝",
+                              f"{ext}: {_why}")
+                    continue
                 force_delete_userchoice(ext)
                 with winreg.CreateKeyEx(HKCR, ext, 0, KEY_SET_VALUE_64) as k:
                     winreg.SetValueEx(k, None, 0, winreg.REG_SZ, progid)
+                # 修复(2026-11-16)：与 _recover_locked 同口径——只写 HKCR 会被
+                # HKCU\Software\Classes\<ext> 的用户级覆盖遮蔽，锁定形同虚设。
                 try:
-                    self.update_extension(ext, reason="锁定重落实")  # 同步基准为锁定态
-                except Exception:
-                    pass
+                    with winreg.CreateKeyEx(_hkcu(), f"Software\\Classes\\{ext}",
+                                           0, KEY_SET_VALUE_64) as k:
+                        winreg.SetValueEx(k, None, 0, winreg.REG_SZ, progid)
+                except OSError as e:
+                    fail += 1
+                    logger.error(f"重建基准后锁定 {ext} 失败：用户级覆盖写入被拒（{e}），"
+                                 f"该锁定会被 HKCU 覆盖遮蔽")
+                    continue
+                try:
+                    _synced = bool(self.update_extension(ext, reason="锁定重落实"))
+                except Exception as e:
+                    _synced = False
+                    logger.error(f"重建基准后同步 {ext} 基准异常: {e}")
+                if not _synced:
+                    unsynced += 1
+                    logger.error(f"重建基准后 {ext} 已锁定但基准未同步，下一轮扫描会把锁定态判成篡改")
                 ok += 1
-            except Exception:
-                continue
-        if ok:
-            log_event("LOCK", "重建基准后重新锁定", "成功", f"{ok}/{len(locked)}个扩展名")
+            except Exception as e:
+                fail += 1
+                logger.error(f"重建基准后锁定 {ext} 失败: {e}")
+        if ok or fail or unsynced:
+            _level = "成功" if (fail == 0 and unsynced == 0) else ("部分成功" if ok else "失败")
+            log_event("LOCK", "重建基准后重新锁定", _level,
+                      f"成功{ok}/失败{fail}/基准未同步{unsynced}（共{len(locked)}个扩展名）")
 
     def _clear_all_user_choice(self):
         """清除所有 UserChoice 键（用于默认模式）"""
@@ -1497,8 +1749,17 @@ class BaselineManager:
         log_event("ALL", "清除UserChoice", "成功", f"清除{count}个")
         return count
 
-    def _push_history(self):
-        """将当前基准推入历史，保留最近5个版本"""
+    def _push_history(self, force=True):
+        """将当前基准推入历史，保留最近5个版本。
+
+        修复(2026-11-16)：`update_extension`（用户每次"同意"、每次锁定同步）都会
+        调本函数复制整份基准（2MB 级）。一次批量操作就能把 5 个历史版本全部挤掉，
+        真正需要回滚的旧版本反而没了。高频路径改为节流（30 秒内只留一次），
+        重建/恢复历史等显式操作仍强制留档（force=True）。"""
+        if not force:
+            _now = time.time()
+            if _now - getattr(self, "_last_history_push", 0) < 30:
+                return
         if not os.path.exists(BASELINE_FILE):
             return
         try:
@@ -1516,6 +1777,7 @@ class BaselineManager:
                     os.remove(os.path.join(HISTORY_DIR, old))
                 except OSError:
                     pass
+            self._last_history_push = time.time()
         except OSError as e:
             logger.error(f"历史版本保存失败: {e}")
 
@@ -1557,8 +1819,14 @@ class BaselineManager:
                                f"（旧版本读取缺陷），已按当前状态补齐")
             self._push_history()
             with self._lock:
+                old_baseline = self.baseline
                 self.baseline = data
-            self.save()
+                if not self._save_signed(BASELINE_FILE, data, "历史基准"):
+                    self.baseline = old_baseline
+                    if not self._save_signed(BASELINE_FILE, old_baseline, "历史基准回滚"):
+                        logger.error("历史基准保存失败且磁盘回滚失败")
+                    log_event("ALL", "恢复历史基准", "失败", "保存失败，已回滚内存状态")
+                    return False
             log_event("ALL", "恢复历史基准", "成功",
                       f"{filename}（补齐空记录字段 {filled} 个）")
             return True
@@ -1571,27 +1839,96 @@ class BaselineManager:
         更新单个扩展名的基准（用户单次同意或锁定同步等场景调用）。
         同时推入历史版本。
         """
-        self._push_history()
+        if not isinstance(ext, str) or not ext.startswith("."):
+            log_event(str(ext), "更新基准", "失败", "扩展名无效")
+            return False
+        self._push_history(force=False)
+        try:
+            snapshot = snapshot_extension(ext)
+        except Exception as e:
+            log_event(ext, "更新基准", "失败", f"快照失败: {e}")
+            return False
         with self._lock:
-            self.baseline[ext] = snapshot_extension(ext)
-        self.save()
-        log_event(ext, "更新基准", "成功", reason)
-        return True
+            old_baseline = copy.deepcopy(self.baseline)
+            missing = object()
+            old_item = self.baseline.get(ext, missing)
+            self.baseline[ext] = snapshot
+            if self._save_signed(BASELINE_FILE, self.baseline, "基准"):
+                log_event(ext, "更新基准", "成功", reason)
+                return True
+            if old_item is missing:
+                self.baseline.pop(ext, None)
+            else:
+                self.baseline[ext] = old_item
+            # _save_signed 可能已完成 JSON 替换、仅在签名阶段失败；必须把旧数据
+            # 也写回磁盘，否则重启后会把这次失败的“同意”重新加载回来。
+            if not self._save_signed(BASELINE_FILE, old_baseline, "基准回滚"):
+                logger.error(f"{ext} 基准保存失败且磁盘回滚失败，请检查 userdata 可写性")
+        log_event(ext, "更新基准", "失败", f"{reason}：保存失败，已回滚")
+        return False
 
     def update_selected_extensions(self, ext_list):
-        """批量更新选中扩展名的基准（对比选择后调用）"""
-        self._push_history()
-        count = 0
+        """批量更新选中扩展名：任一快照失败则整批不写，避免部分同意。"""
+        self._push_history(force=False)
+        requested = list(dict.fromkeys(ext_list or ()))
+        if not requested:
+            return 0
+        snapshots = {}
+        errors = []
+        for ext in requested:
+            try:
+                snapshot = snapshot_extension(ext)
+                if not isinstance(snapshot, dict):
+                    raise ValueError("快照不是有效对象")
+                snapshots[ext] = snapshot
+            except Exception as e:
+                errors.append((ext, str(e)))
+        if errors or len(snapshots) != len(requested):
+            log_event("SYSTEM", "批量更新基准", "失败",
+                      "已取消整批保存：" + ", ".join(f"{e}({msg})" for e, msg in errors[:5]))
+            return 0
         with self._lock:
-            for ext in ext_list:
-                try:
-                    self.baseline[ext] = snapshot_extension(ext)
-                    count += 1
-                except Exception:
-                    pass
-        self.save()
-        log_event("SYSTEM", "批量更新基准", "成功", f"更新{count}/{len(ext_list)}个扩展名")
+            old_baseline = copy.deepcopy(self.baseline)
+            self.baseline.update(snapshots)
+            if not self._save_signed(BASELINE_FILE, self.baseline, "基准"):
+                self.baseline = old_baseline
+                if not self._save_signed(BASELINE_FILE, old_baseline, "基准回滚"):
+                    logger.error("批量基准保存失败且磁盘回滚失败，请检查 userdata 可写性")
+                log_event("SYSTEM", "批量更新基准", "失败", "保存失败，已回滚全部选中项")
+                return 0
+        count = len(snapshots)
+        log_event("SYSTEM", "批量更新基准", "成功", f"更新{count}/{len(requested)}个扩展名")
         return count
+
+    def set_userchoice(self, ext, progid, hashval):
+        """把基准中的 UserChoice 同步为指定值。
+
+        仅用于"基准 ProgId 已失效"（无 open command 且类关联未变）的采纳，
+        不用于恢复写回。与 clear_userchoice 一样在基准锁内改字段再 save，
+        避免监控线程并发序列化时抛 dictionary changed size。
+        """
+        changed = False
+        with self._lock:
+            old_baseline = copy.deepcopy(self.baseline)
+            item = self.baseline.get(ext)
+            if isinstance(item, dict):
+                for key, val in (("userchoice_progid", progid),
+                                ("userchoice_hash", hashval)):
+                    fld = item.get(key)
+                    if not isinstance(fld, dict):
+                        continue
+                    if fld.get("value") != val:
+                        fld["value"] = val
+                        fld["type"] = winreg.REG_SZ if val is not None else None
+                        fld["present"] = val is not None
+                        fld["read_ok"] = True
+                        changed = True
+                if changed and not self._save_signed(BASELINE_FILE, self.baseline, "基准"):
+                    self.baseline = old_baseline
+                    if not self._save_signed(BASELINE_FILE, old_baseline, "基准回滚"):
+                        logger.error(f"{ext} UserChoice 基准回滚失败")
+                    return False
+        return changed
 
     def clear_userchoice(self, ext):
         """
@@ -1601,15 +1938,23 @@ class BaselineManager:
         """
         changed = False
         with self._lock:
-            if ext in self.baseline:
+            old_baseline = copy.deepcopy(self.baseline)
+            item = self.baseline.get(ext)
+            if isinstance(item, dict):
                 for key in ("userchoice_progid", "userchoice_hash"):
-                    if key in self.baseline[ext]:
-                        if self.baseline[ext][key].get("value") is not None:
-                            self.baseline[ext][key]["value"] = None
-                            self.baseline[ext][key]["type"] = None
-                            changed = True
+                    fld = item.get(key)
+                    if isinstance(fld, dict) and fld.get("value") is not None:
+                        fld["value"] = None
+                        fld["type"] = None
+                        fld["present"] = False
+                        fld["read_ok"] = True
+                        changed = True
+                if changed and not self._save_signed(BASELINE_FILE, self.baseline, "基准"):
+                    self.baseline = old_baseline
+                    if not self._save_signed(BASELINE_FILE, old_baseline, "基准回滚"):
+                        logger.error(f"{ext} UserChoice 基准回滚失败")
+                    return False
         if changed:
-            self.save()
             log_event(ext, "UserChoice", "基准已清除", "Windows保护拒绝写入,删除键后同步基准")
         return changed
 
@@ -1630,7 +1975,7 @@ class ChangeHistoryManager:
         self.data_dir = data_dir
         self.history_file = os.path.join(data_dir, "change_history.json")
         self.records = []
-        self.audit_level = "normal"
+        self.audit_level = "detailed"
         self._load()
 
     def set_audit_level(self, level):
@@ -1642,17 +1987,66 @@ class ChangeHistoryManager:
             if os.path.exists(self.history_file):
                 with open(self.history_file, "r", encoding="utf-8") as f:
                     self.records = json.load(f)
+                return
         except Exception:
+            # 审查 P2-02：主文件损坏时先尝试 .bak，仍失败再置空并留痕
+            try:
+                _bak = self.history_file + ".bak"
+                if os.path.exists(_bak):
+                    with open(_bak, "r", encoding="utf-8") as f:
+                        self.records = json.load(f)
+                    logger.warning(f"审计历史主文件损坏，已从备份恢复: {_bak}")
+                    return
+            except Exception:
+                pass
             self.records = []
+            try:
+                logger.error("审计历史加载失败且无可用备份，记录已置空")
+            except Exception:
+                pass
+
+    @staticmethod
+    def _json_safe(value):
+        """把 bytes/自定义对象递归转成可 JSON 序列化的值，避免整份历史被丢掉。"""
+        if value is None or isinstance(value, (str, int, float, bool)):
+            return value
+        if isinstance(value, (bytes, bytearray)):
+            try:
+                return value.decode("utf-8", "replace")
+            except Exception:
+                return value.hex()
+        if isinstance(value, dict):
+            return {str(k): ChangeHistoryManager._json_safe(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple, set)):
+            return [ChangeHistoryManager._json_safe(v) for v in value]
+        return str(value)
 
     def _save(self):
         try:
             if len(self.records) > self.MAX_RECORDS:
                 self.records = self.records[-self.MAX_RECORDS:]
-            with open(self.history_file, "w", encoding="utf-8") as f:
-                json.dump(self.records, f, ensure_ascii=False, indent=2)
-        except Exception:
-            pass
+            safe_records = self._json_safe(self.records)
+            # 审查 P2-02：原子写 + 备份，避免截断文件导致历史被静默清空
+            _tmp = self.history_file + ".tmp"
+            with open(_tmp, "w", encoding="utf-8") as f:
+                json.dump(safe_records, f, ensure_ascii=False, indent=2)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
+            try:
+                if os.path.exists(self.history_file):
+                    shutil.copy2(self.history_file, self.history_file + ".bak")
+            except Exception:
+                pass
+            os.replace(_tmp, self.history_file)
+        except Exception as e:
+            # 不能再静默：历史只留在内存，重启即丢
+            try:
+                logger.error(f"审计历史保存失败（记录仍在内存）: {e}")
+            except Exception:
+                pass
 
     def _normalize_source(self, source=None):
         if not source:

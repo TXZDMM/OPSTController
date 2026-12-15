@@ -24,6 +24,7 @@ import base64
 import hmac
 import hashlib
 from ctypes import wintypes
+from winverify import verify_authenticode
 from tkinter import filedialog
 from datetime import datetime
 import tkinter as tk
@@ -102,7 +103,11 @@ def _final_exit(code=0):
         # 子进程退出前调度独立进程延迟 kill 父进程（同权限可杀），弹窗随之关闭，
         # _MEI 释放后由上面两路延迟删除完成清理。仅 frozen 且 onefile 时启用
         # （源码运行时父进程是用户终端，严禁误杀；onedir 无 _MEI 弹窗问题，无需 kill）。
-        if getattr(sys, "frozen", False) and is_onefile_tmp:
+        # 修复(2026-11-16)：--verify-ext 子进程的父进程就是主程序本身。
+        # 它若照常调度"延迟 kill 父进程"，只读二次检测失败退出 4 秒后会把
+        # 正在运行的主程序杀掉（自伤）。验证子进程一律不参与 kill 父进程。
+        if (getattr(sys, "frozen", False) and is_onefile_tmp
+                and "--verify-ext" not in sys.argv):
             try:
                 _ppid = os.getppid()
                 if _ppid and _ppid > 4:
@@ -161,10 +166,7 @@ def _popen(cmd, **kwargs):
 APP_NAME = "OPSTcontroller"
 
 
-APP_VERSION = "0.8.1"
-
-
-UPDATE_URL = "https://raw.githubusercontent.com/TXZDMM/OPSTController/main/update.json"
+APP_VERSION = "0.8.18-fix5"
 
 
 MUTEX_NAME = "OPSTcontroller_SingleInstance_Mutex"
@@ -207,33 +209,124 @@ def _ensure_dir(path, name):
             return path
 
 
+def _ensure_data_dir(path, name):
+    """机器级/用户级数据目录：建不出来就保留原路径，绝不回退 TEMP。
+
+    回退 TEMP 会让“机器级基准/配置”落到每个用户都能改的临时目录，
+    既破坏多用户一致性，也让 P1-3 的可信输入边界失效。失败应在首次
+    读写时明确报错，而不是静默换目录。"""
+    try:
+        os.makedirs(path, exist_ok=True)
+    except Exception:
+        pass
+    return path
+
+
+def _machine_data_base():
+    if os.name == "nt":
+        base = os.environ.get("ProgramData") or os.environ.get("ALLUSERSPROFILE")
+        if not base:
+            base = r"C:\ProgramData"
+    else:
+        base = os.path.join(os.path.expanduser("~"), ".local", "share")
+    return os.path.join(base, "OPSTController")
+
+
+def _user_data_base():
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA")
+        if not base:
+            base = os.path.join(os.path.expanduser("~"), "AppData", "Local")
+    else:
+        base = os.environ.get("XDG_DATA_HOME") or os.path.join(
+            os.path.expanduser("~"), ".local", "share")
+    return os.path.join(base, "OPSTController")
+
+
 RUNTIME_DIR = _ensure_dir(os.path.join(APP_DIR, "runtime"), "runtime")
 
-USERDATA_DIR = _ensure_dir(os.path.join(APP_DIR, "userdata"), "userdata")
+# P2-4：机器级数据（基准/配置/完整性清单/黑名单）与用户级数据（日志/
+# 操作历史）分开存放。机器级不再回退 TEMP，避免普通用户改临时目录。
+MACHINE_DATA_DIR = _ensure_data_dir(_machine_data_base(), "machine_userdata")
+USER_DATA_DIR = _ensure_data_dir(_user_data_base(), "user_userdata")
+USERDATA_DIR = MACHINE_DATA_DIR  # 兼容旧引用：默认指机器级目录
 
 
 NSUDO_ROOT = os.environ.get("OPST_NSudo_PATH", "") or RUNTIME_DIR
 
 
-BASELINE_FILE = os.path.join(USERDATA_DIR, "baseline.json")
+BASELINE_FILE = os.path.join(MACHINE_DATA_DIR, "baseline.json")
 
 
-HISTORY_DIR = os.path.join(USERDATA_DIR, "baseline_history")
+HISTORY_DIR = os.path.join(MACHINE_DATA_DIR, "baseline_history")
 
 
-LOG_FILE = os.path.join(USERDATA_DIR, "protector.log")
+LOG_FILE = os.path.join(USER_DATA_DIR, "protector.log")
 
 
-CONFIG_FILE = os.path.join(USERDATA_DIR, "config.json")
+CONFIG_FILE = os.path.join(MACHINE_DATA_DIR, "config.json")
 
 
-PROGRAM_NAMES_FILE = os.path.join(USERDATA_DIR, "program_names.json")
+PROGRAM_NAMES_FILE = os.path.join(MACHINE_DATA_DIR, "program_names.json")
 
 
 # === 修复(缺陷#5/F1)：userdata 完整性校验与恢复路径白名单 ===
 # 攻击面：同用户本地攻击者改写 baseline/config/process_blacklist/program_names，
 # 可致检测失明，甚至把 Run 键等任意路径塞进 baseline 借工具的 TI 令牌写出（提权链）。
-INTEGRITY_MANIFEST_FILE = os.path.join(USERDATA_DIR, "userdata_integrity.json")
+INTEGRITY_MANIFEST_FILE = os.path.join(MACHINE_DATA_DIR, "userdata_integrity.json")
+
+
+def _migrate_legacy_userdata():
+    """把旧版 APP_DIR\\userdata 里的数据一次性复制到新的机器级/用户级目录。
+
+    只复制、不删除旧目录；目标已存在时不覆盖，避免用旧基准覆盖新数据。
+    迁移失败不阻塞启动，后续读写会在新目录报明确错误。"""
+    legacy = os.path.join(APP_DIR, "userdata")
+    try:
+        if not os.path.isdir(legacy):
+            return
+        if os.path.normcase(os.path.abspath(legacy)) == os.path.normcase(
+                os.path.abspath(MACHINE_DATA_DIR)):
+            return
+    except Exception:
+        return
+    machine_files = ("baseline.json", "config.json", "program_names.json",
+                     "userdata_integrity.json", "process_blacklist.json",
+                     "process_blacklist_history.json")
+    for name in machine_files:
+        src = os.path.join(legacy, name)
+        dst = os.path.join(MACHINE_DATA_DIR, name)
+        try:
+            if os.path.isfile(src) and not os.path.exists(dst):
+                shutil.copy2(src, dst)
+        except Exception:
+            pass
+    src_hist = os.path.join(legacy, "baseline_history")
+    try:
+        if os.path.isdir(src_hist):
+            os.makedirs(HISTORY_DIR, exist_ok=True)
+            for fn in os.listdir(src_hist):
+                s = os.path.join(src_hist, fn)
+                d = os.path.join(HISTORY_DIR, fn)
+                if os.path.isfile(s) and not os.path.exists(d):
+                    shutil.copy2(s, d)
+    except Exception:
+        pass
+    for name in ("protector.log", "change_history.json"):
+        src = os.path.join(legacy, name)
+        dst = os.path.join(USER_DATA_DIR, name)
+        try:
+            if os.path.isfile(src) and not os.path.exists(dst):
+                shutil.copy2(src, dst)
+        except Exception:
+            pass
+
+
+try:
+    _migrate_legacy_userdata()
+except Exception:
+    pass
+
 
 # 恢复/写回允许的注册表前缀（路径白名单）——即使完整性校验被绕过，也写不出白名单外
 BASELINE_ALLOWED_UC_PREFIX = r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts"
@@ -246,7 +339,7 @@ def _integrity_key():
     上"普通用户进程 / NSudo TI 进程 / SYSTEM 进程"算出的 HMAC 各不相同：
     主进程以 TI 写盘签名，子进程用普通用户身份复核时必然不匹配 → 每次启动都
     报"userdata 被改动"并清空基准（实测桌面版 baseline.json 大小与清单一致，
-    但 HMAC 在 TXZDMM / SYSTEM / 空 三种身份下都不匹配）。密钥必须与进程身份无关，
+    但 HMAC 在 普通用户 / SYSTEM / 空 三种身份下都不匹配）。密钥必须与进程身份无关，
     只保留机器级信息。
 
     说明：HMAC 用于检测意外损坏/明显篡改并在加载时告警；密钥可从本机派生，
@@ -265,34 +358,79 @@ def _integrity_key():
             + str(machine_guid)).encode("utf-8")
 
 
+# 清单文件是"读-改-写"结构：主线程保存基准、监控线程保存黑名单时会并发签名，
+# 两个 read-modify-write 交错会丢掉对方的条目（下次启动该文件被误判"缺记录"）。
+# 只保护进程内访问，跨进程并发仍由原子替换 + 加载侧自愈兜底。
+_INTEGRITY_LOCK = threading.RLock()
+
+
 def sign_userdata_file(filename):
     """对 userdata 数据文件计算 HMAC-SHA256 并写入清单（原子替换）。
     返回 True/False。"""
     try:
-        with open(filename, 'rb') as _f:
-            _data = _f.read()
-        _digest = hmac.new(_integrity_key(), _data, hashlib.sha256).hexdigest()
-        manifest = {}
-        if os.path.exists(INTEGRITY_MANIFEST_FILE):
-            try:
-                with open(INTEGRITY_MANIFEST_FILE, 'r', encoding='utf-8') as _f:
-                    manifest = json.load(_f)
-            except Exception:
+        with _INTEGRITY_LOCK:
+            with open(filename, 'rb') as _f:
+                _data = _f.read()
+            _digest = hmac.new(_integrity_key(), _data, hashlib.sha256).hexdigest()
+            manifest = {}
+            if os.path.exists(INTEGRITY_MANIFEST_FILE):
+                try:
+                    with open(INTEGRITY_MANIFEST_FILE, 'r', encoding='utf-8') as _f:
+                        manifest = json.load(_f)
+                except Exception:
+                    manifest = {}
+            if not isinstance(manifest, dict):
                 manifest = {}
-        manifest[os.path.basename(filename)] = {"hmac": _digest, "size": len(_data)}
-        _tmp = INTEGRITY_MANIFEST_FILE + ".tmp"
-        with open(_tmp, 'w', encoding='utf-8') as _f:
-            json.dump(manifest, _f, ensure_ascii=False, indent=2)
-        os.replace(_tmp, INTEGRITY_MANIFEST_FILE)
-        return True
+            manifest[os.path.basename(filename)] = {"hmac": _digest, "size": len(_data)}
+            _tmp = INTEGRITY_MANIFEST_FILE + ".tmp"
+            with open(_tmp, 'w', encoding='utf-8') as _f:
+                json.dump(manifest, _f, ensure_ascii=False, indent=2)
+            os.replace(_tmp, INTEGRITY_MANIFEST_FILE)
+            return True
+    except Exception:
+        return False
+
+
+def sign_userdata_bytes(filename, data):
+    """对「尚未落盘的新内容」提前签完整性清单，清单键仍用目标文件名。
+
+    修复(0.8.14)：baseline._save_signed 原来是「先替换正式文件、再签名」，
+    签名失败时新数据其实已经落盘——界面提示的「保存失败、已回滚」是假的，
+    重启后读到的仍是新值。改为先写 .tmp、按 .tmp 内容签名、成功后再
+    os.replace，签名失败时正式文件保持旧状态，「保存失败」才名副其实。
+    返回 True/False（与 sign_userdata_file 同口径，不抛异常）。"""
+    try:
+        with _INTEGRITY_LOCK:
+            manifest = {}
+            if os.path.exists(INTEGRITY_MANIFEST_FILE):
+                try:
+                    with open(INTEGRITY_MANIFEST_FILE, 'r', encoding='utf-8') as _f:
+                        manifest = json.load(_f)
+                except Exception:
+                    manifest = {}
+            if not isinstance(manifest, dict):
+                manifest = {}
+            manifest[os.path.basename(filename)] = {
+                "hmac": hmac.new(_integrity_key(), data, hashlib.sha256).hexdigest(),
+                "size": len(data),
+            }
+            _tmp = INTEGRITY_MANIFEST_FILE + ".tmp"
+            with open(_tmp, 'w', encoding='utf-8') as _f:
+                json.dump(manifest, _f, ensure_ascii=False, indent=2)
+            os.replace(_tmp, INTEGRITY_MANIFEST_FILE)
+            return True
     except Exception:
         return False
 
 
 def verify_userdata_file(filename):
     """校验 userdata 数据文件 HMAC。
-    返回 True(通过) / False(清单有记录但校验失败=文件被改动) /
-    None(无清单记录或清单损坏=未受保护/首次运行，不告警)。"""
+    返回 True(通过) / False(校验失败=文件被改动，或清单在但没有本文件记录) /
+    None(清单不存在或无法解析=首次运行/清单被整体删除，不告警)。
+
+    修复(2026-11-16)：清单存在而其中没有本文件条目时，此前返回 None 被调用方
+    当成"未受保护"放过——只要删掉清单里这一条就能绕过完整性校验。现改为
+    False（视为篡改），使绕过代价从"删一个条目"变成"删整个清单文件"。"""
     try:
         with open(filename, 'rb') as _f:
             _data = _f.read()
@@ -300,9 +438,11 @@ def verify_userdata_file(filename):
             return None
         with open(INTEGRITY_MANIFEST_FILE, 'r', encoding='utf-8') as _f:
             manifest = json.load(_f)
-        _rec = manifest.get(os.path.basename(filename))
-        if not _rec:
+        if not isinstance(manifest, dict):
             return None
+        _rec = manifest.get(os.path.basename(filename))
+        if not isinstance(_rec, dict) or not str(_rec.get("hmac", "")):
+            return False
         _digest = hmac.new(_integrity_key(), _data, hashlib.sha256).hexdigest()
         return hmac.compare_digest(_digest, str(_rec.get("hmac", "")))
     except Exception:
@@ -384,7 +524,15 @@ def is_baseline_path_allowed(root, path):
                 or _root_name in ("hkey_local_machine",)
                 or root in (winreg.HKEY_LOCAL_MACHINE,))
     if not (_is_hkcr or _is_hkcu or _is_hklm):
-        return False
+        # 兼容旧快照（2026-11-28）：早期版本把 root 记成 "?"，升级后加载时
+        # 会把整份基准按"非法路径"丢弃（实锤：已过滤 1284 项，随即退化成
+        # 重新建基准）。仅在路径形态仍在文件关联白名单内时按 HKCR 处理，
+        # 其余保持拒绝（F1 的提权链约束不放宽）。
+        if p_l.startswith("software\\classes\\") or (
+                len(p_l.split("\\")) == 1 and _is_ext_segment(p_l)):
+            _is_hkcr = True
+        else:
+            return False
 
     # 形态 4：UserChoice（只允许 HKCU 蜂巢）
     _uc_prefix = BASELINE_ALLOWED_UC_PREFIX.lower()
@@ -452,7 +600,243 @@ def filter_baseline_items(baseline_data):
 MAX_HISTORY_VERSIONS = 5
 
 
-POLL_INTERVAL = 2          # 轮询间隔(秒)
+# P1-3：baseline/config 里的 command 值不能当可信输入。TI 身份写回前必须
+# 验证目标 exe 位于受信任目录，且命令确实带 %1 文件参数；否则普通用户只要
+# 改 userdata 就能借保护器把任意 exe 注册成机器级文件关联。
+_ASSOC_BLOCKED_EXE_NAMES = frozenset({
+    "cmd.exe", "powershell.exe", "pwsh.exe", "powershell_ise.exe",
+    "wscript.exe", "cscript.exe", "mshta.exe", "regsvr32.exe", "msiexec.exe",
+    "rundll32.exe", "explorer.exe", "dllhost.exe", "wmic.exe",
+    "bitsadmin.exe", "certutil.exe", "installutil.exe", "msbuild.exe",
+    "mmc.exe", "control.exe", "regedit.exe", "forfiles.exe",
+    "python.exe", "pythonw.exe", "py.exe", "node.exe", "java.exe",
+    "javaw.exe", "bash.exe", "wsl.exe",
+})
+
+
+def _assoc_command_exe(command):
+    """从 shell 命令串中取出可执行文件路径（与 engine._progid_command_exe
+    同口径：支持引号/未加引号、路径含空格，解析失败返回 None）。"""
+    if not command:
+        return None
+    s = str(command).strip()
+    if not s:
+        return None
+    exe = None
+    if s.startswith('"'):
+        end = s.find('"', 1)
+        exe = s[1:end] if end > 0 else s.strip('"')
+    else:
+        m = re.search(r'^(.*?\.(?:exe|com|bat|cmd|scr|msc))(?=["\s,])', s, re.I)
+        if m:
+            exe = m.group(1)
+    if not exe or not re.search(r'\.(?:exe|com|bat|cmd|scr|msc)$', exe, re.I):
+        return None
+    try:
+        exe = os.path.expandvars(exe).strip().strip('"')
+    except Exception:
+        pass
+    return exe or None
+
+
+def _assoc_resolve_exe(exe):
+    """解析命令里的 exe 到真实存在的绝对路径；不存在返回 None。"""
+    if not exe:
+        return None
+    try:
+        p = os.path.expandvars(str(exe)).strip().strip('"')
+    except Exception:
+        p = str(exe).strip().strip('"')
+    if not p:
+        return None
+    candidates = []
+    if os.path.isabs(p):
+        candidates.append(p)
+        # Program Files 32/64 视图互查
+        if "Program Files (x86)" in p:
+            candidates.append(p.replace("Program Files (x86)", "Program Files"))
+        elif "Program Files" in p:
+            candidates.append(p.replace("Program Files", "Program Files (x86)"))
+    else:
+        base = os.path.basename(p)
+        win_dir = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+        candidates.extend((
+            os.path.join(win_dir, "System32", base),
+            os.path.join(win_dir, "SysWOW64", base),
+            os.path.join(win_dir, base),
+        ))
+        for d in (os.environ.get("PATH") or "").split(os.pathsep):
+            if d:
+                candidates.append(os.path.join(d, base))
+    for cand in candidates:
+        try:
+            if os.path.isfile(cand):
+                return os.path.realpath(cand)
+        except Exception:
+            continue
+    return None
+
+
+def _assoc_is_trusted_exe_path(path):
+    """exe 是否位于受信任目录（Program Files / Windows 系统目录）。
+
+    不接受用户可写目录（桌面/下载/AppData/TEMP/任意用户目录/任意盘符工具目录）。
+    P1-3 的威胁模型是"同用户低权进程改 userdata，借 TI 写机器级关联"；
+    没有数字签名校验时，路径白名单是唯一能稳定阻断该链的判据。"""
+    if not path:
+        return False
+    try:
+        norm = os.path.normcase(os.path.abspath(os.path.realpath(path)))
+    except Exception:
+        norm = os.path.normcase(os.path.abspath(str(path)))
+    roots = []
+    for env_name in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432",
+                     "SystemRoot", "windir"):
+        v = os.environ.get(env_name)
+        if v:
+            roots.append(v)
+    roots.extend((r"C:\Program Files", r"C:\Program Files (x86)", r"C:\Windows"))
+    seen = set()
+    for r in roots:
+        try:
+            rn = os.path.normcase(os.path.abspath(os.path.realpath(r)))
+        except Exception:
+            rn = os.path.normcase(os.path.abspath(str(r)))
+        if rn in seen:
+            continue
+        seen.add(rn)
+        if norm == rn or norm.startswith(rn + os.sep):
+            return True
+    return False
+
+
+def is_trusted_association_command(command, require_placeholder=True, trusted_publishers=None):
+    """校验 TI 将要写回的 shell\\open\\command 是否可信。
+
+    返回 (ok, reason)。要求：
+      1) 能解析出 exe，且文件真实存在；
+      2) exe 位于 Program Files / Windows 系统目录，或
+         Authenticode 签名有效且发布者命中允许列表；
+      3) 不是 cmd/powershell/rundll32 等可执行任意代码的解释器（即使有签名）；
+      4) 命令包含 %1/%L/%* 等文件参数占位符（防止固定命令植入）。
+
+    P1-3 追加 Authenticode：路径白名单外不再一律拒绝，而是允许
+    “签名有效 + Microsoft/显式发布者指纹”的便携版程序。签名只作为
+    附加放行条件，不替代路径白名单和解释器拒绝。
+    """
+    if command is None:
+        return False, "命令为空"
+    s = str(command).strip()
+    if not s:
+        return False, "命令为空"
+    if len(s) > 2048:
+        return False, "命令过长"
+    # .exe/.bat/.cmd/.msi 等"文件自身就是执行体"的系统关联命令：
+    # exefile/batfile/cmdfile 的 open 命令就是 `"%1" %*`，没有独立的
+    # 受信任 exe 路径；按原样执行用户双击的文件，不能按"任意 exe"拒绝。
+    if re.fullmatch(r'\s*"?(?:%1|%L)"?\s*(?:%\*|\*)?\s*', s, re.I):
+        return True, ""
+    if require_placeholder and not re.search(r'%(?:1|l|L|\*|v|V)(?![0-9A-Za-z_])', s):
+        return False, "命令缺少 %1 文件参数"
+    exe = _assoc_command_exe(s)
+    if not exe:
+        return False, "无法解析可执行文件"
+    resolved = _assoc_resolve_exe(exe)
+    if not resolved:
+        return False, "可执行文件不存在"
+    base = os.path.basename(resolved).lower()
+    if base in _ASSOC_BLOCKED_EXE_NAMES:
+        return False, f"禁止解释器/宿主程序: {base}"
+    if _assoc_is_trusted_exe_path(resolved):
+        return True, ""
+    # 路径白名单外：只接受有效 Authenticode + 允许的发布者。
+    # 非 Windows / WinTrust 不可用时 fail-closed。
+    ok, reason, _info = verify_authenticode(resolved, trusted_publishers)
+    if ok:
+        return True, ""
+    return False, "可执行文件不在受信任目录，且未通过签名校验: " + str(reason)[:120]
+
+
+def _assoc_is_appx_progid(prog_id):
+    p = str(prog_id or "").lower()
+    return p.startswith("appx") or bool(
+        re.match(r"^[a-z0-9_.\-]+_[a-z0-9]{13}!.+$", p))
+
+
+def _assoc_read_progid_command(prog_id, hkcu_root=None):
+    """读取 ProgId 的 open 命令（HKLM + 交互用户 HKCU，最后 HKCR 兜底）。"""
+    try:
+        hkcu_root = hkcu_root or HKCU
+    except Exception:
+        hkcu_root = None
+    candidates = [(HKLM, "SOFTWARE\\Classes\\" + prog_id + "\\shell\\open\\command")]
+    if hkcu_root is not None:
+        candidates.append((hkcu_root,
+                           "Software\\Classes\\" + prog_id + "\\shell\\open\\command"))
+    candidates.append((HKCR, prog_id + "\\shell\\open\\command"))
+    for root, path in candidates:
+        try:
+            with winreg.OpenKey(root, path) as k:
+                try:
+                    val, _typ = winreg.QueryValueEx(k, "")
+                except OSError:
+                    continue
+            if val:
+                return str(val)
+        except OSError:
+            continue
+        except Exception:
+            continue
+    return None
+
+
+def is_safe_lock_target_value(target, hkcu_root=None, trusted_publishers=None):
+    """校验 locked_defaults / 基准里的 ProgId/路径目标是否可信。
+
+    路径目标：必须是受信任目录下真实存在的 exe，或通过 Authenticode 且
+             发布者在允许列表的 exe；命令模板必须带 %1；
+    ProgId：必须形态合法，且其 open 命令通过 is_trusted_association_command；
+    AppX：没有传统 command，按可用处理。
+    返回 (ok, reason)。"""
+    if target is None:
+        return False, "锁定目标为空"
+    t = str(target).strip()
+    if not t:
+        return False, "锁定目标为空"
+    if '"' in t or "\x00" in t or len(t) > 2048:
+        return False, "锁定目标包含非法字符"
+    if _assoc_is_appx_progid(t):
+        return True, ""
+    # 绝对路径（含 UNC）
+    if re.match(r'^[A-Za-z]:[\\/]', t) or t.startswith("\\\\") or os.path.isabs(t):
+        return is_trusted_association_command(
+            f'"{t}" "%1"', trusted_publishers=trusted_publishers)
+    # Applications\foo.exe / CLSID\{GUID} 是 HKCR 下的 ProgId 形态，不是文件路径
+    if (t.lower().startswith("applications\\")
+            or t.lower().startswith("clsid\\")):
+        return _assoc_validate_progid_target(
+            t, hkcu_root, trusted_publishers=trusted_publishers)
+    if "\\" in t or "/" in t:
+        return False, "锁定目标不是受信任的绝对程序路径"
+    if not _is_progid_segment(t):
+        return False, "ProgId 形态非法"
+    return _assoc_validate_progid_target(
+        t, hkcu_root, trusted_publishers=trusted_publishers)
+
+
+def _assoc_validate_progid_target(prog_id, hkcu_root=None, trusted_publishers=None):
+    _is_app_progid = bool(re.match(r'^Applications\\[^\\]+\.exe$', str(prog_id), re.I))
+    _is_clsid = bool(re.match(r'^CLSID\\\{[0-9a-f\-]{8,}\}$', str(prog_id), re.I))
+    if not (_is_progid_segment(prog_id) or _is_app_progid or _is_clsid):
+        return False, "ProgId 形态非法"
+    cmd = _assoc_read_progid_command(prog_id, hkcu_root=hkcu_root)
+    if not cmd:
+        return False, "ProgId 没有可验证的 open 命令"
+    return is_trusted_association_command(
+        cmd, trusted_publishers=trusted_publishers)
+
+
+POLL_INTERVAL = 2          # 无事件时的兜底轮询间隔(秒)；实际发现延迟=本轮全量检测耗时+此间隔
 
 
 DEEP_SCAN_INTERVAL = 600   # 深层扫描间隔(秒)，7位置全量扫描较慢，10分钟一次
@@ -726,6 +1110,7 @@ __all__ = [
     'LOG_FILE',
     'LONG',
     'MAX_HISTORY_VERSIONS',
+    'MACHINE_DATA_DIR',
     'MUTEX_NAME',
     'NOTIFY_TIMEOUT',
     'NSUDO_CANDIDATES',
@@ -742,9 +1127,9 @@ __all__ = [
     'ROOT_NAME_MAP',
     'RUNTIME_DIR',
     'SHOW_EVENT_NAME',
-    'UPDATE_URL',
     'USERCHOICE_BASE',
     'USERDATA_DIR',
+    'USER_DATA_DIR',
     'WAIT_OBJECT_0',
     'WAIT_TIMEOUT',
     '_CREATE_NO_WINDOW',
@@ -764,10 +1149,14 @@ __all__ = [
     'advapi32',
     'filter_baseline_items',
     'is_baseline_path_allowed',
+    'is_safe_lock_target_value',
+    'is_trusted_association_command',
     'kernel32',
     'log_event',
     'logger',
     'setup_logger',
     'sign_userdata_file',
+    'sign_userdata_bytes',
     'verify_userdata_file',
+    'verify_authenticode',
 ]

@@ -4,6 +4,7 @@
 # （由 extension_protector.py 保守拆分而来；本模块为自动生成分层文件）
 import winreg
 import json
+import copy
 import os
 import sys
 import time
@@ -84,7 +85,8 @@ def identify_tamperer(prog_id):
     if pid_lower.startswith("appx"):
         try:
             # 从注册表查应用名
-            for root, base in [(HKCR, prog_id), (HKCU, f"Software\\Classes\\{prog_id}")]:
+            for root, base in [(HKCR, prog_id),
+                               (hkcu_interactive_handle(), f"Software\\Classes\\{prog_id}")]:
                 app_name, _ = reg_read_value(root, f"{base}\\Application", "ApplicationName")
                 if app_name:
                     return _appx_friendly_name(app_name), "high"
@@ -382,7 +384,329 @@ def _lock_target_to_progid(target):
     return t
 
 
+def _is_windows_appx_progid(prog_id):
+    """是否为 Windows 商店应用（AppX/UWP）注册的 ProgId。
+
+    两种真实形态：
+      1) 动态 ProgId：AppX43hnxtbyyps62jhe9sqpdzxn1790zetc（由 Shell 生成）
+      2) 包族 ProgId：Microsoft.Windows.Photos_8wekyb3d8bbwe!App
+    只用于"系统归一"判断（见 check_extension），不作为放行白名单依据。
+    """
+    if not prog_id:
+        return False
+    p = str(prog_id).lower()
+    if p.startswith("appx"):
+        return True
+    # 包族名 + 13 位 publisher hash + "!" + AppId
+    return bool(re.match(r"^[a-z0-9_.\-]+_[a-z0-9]{13}!.+$", p))
+
+
+def _exe_exists(path):
+    """判断命令里的可执行文件是否真实存在（含 Program Files 32/64 视图互查）。
+
+    %ProgramFiles% 在 64 位进程里展开成 Program Files，32 位应用常装在
+    Program Files (x86)；只按单一展开判断会把正常应用误判成死链。
+
+    2026-11-28 实测教训：`regedit.exe "%1"` 这类**不带路径**的注册命令，
+    os.path.exists 会按当前工作目录解析而永远为假 → 系统注册表被误判"缺 open
+    命令"，自愈逻辑又从 print 动词借来 notepad 写进 HKCU，把 .reg 的默认打开
+    方式改成了记事本，并额外弹三个"被篡改"提示。裸文件名必须先按
+    System32 / SysWOW64 / Windows / PATH 解析。
+    """
+    if not path:
+        return False
+    try:
+        p = os.path.expandvars(str(path)).strip().strip('"')
+    except Exception:
+        p = str(path)
+    if not p:
+        return False
+    try:
+        if os.path.isabs(p):
+            if os.path.exists(p):
+                return True
+            # Program Files 32/64 视图互查
+            if "Program Files (x86)" in p:
+                alt = p.replace("Program Files (x86)", "Program Files")
+            elif "Program Files" in p:
+                alt = p.replace("Program Files", "Program Files (x86)")
+            else:
+                alt = ""
+            return bool(alt and os.path.exists(alt))
+        base = os.path.basename(p)
+        win_dir = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+        for cand in (os.path.join(win_dir, "System32", base),
+                     os.path.join(win_dir, "SysWOW64", base),
+                     os.path.join(win_dir, base)):
+            if os.path.exists(cand):
+                return True
+        for d in (os.environ.get("PATH") or "").split(os.pathsep):
+            if d and os.path.exists(os.path.join(d, base)):
+                return True
+        return False
+    except Exception:
+        return False
+
+
+def _progid_key_exists(sub_path):
+    """ProgId 子键是否存在于"系统类 + 交互用户类"的任意一处。
+
+    审查 S3：TI/SYSTEM 进程里的 HKEY_CLASSES_ROOT 只合并 HKLM 与 SYSTEM 自己的
+    HKCU，不含交互用户的 HKCU\\Software\\Classes；per-user 安装的应用
+    （VSCode 用户版、绿色软件等）会被误判成空壳。这里显式补读交互用户蜂巢。
+    """
+    import winreg as _w
+    candidates = [(HKLM, "SOFTWARE\\Classes\\" + sub_path)]
+    try:
+        candidates.append((hkcu_interactive_handle(), "Software\\Classes\\" + sub_path))
+    except Exception:
+        pass
+    candidates.append((_w.HKEY_CLASSES_ROOT, sub_path))
+    for root, path in candidates:
+        try:
+            k = _w.OpenKey(root, path)
+            _w.CloseKey(k)
+            return True
+        except OSError:
+            continue
+    return False
+
+
+def _progid_is_registered_app(prog_id):
+    r"""该 ProgId 是否是真实注册的应用（而不是攻击者临时建的壳）。
+
+    2026-11-28 实锤：本机 `PBrush` 的 `shell\edit`、`shell\print`、`CLSID`、
+    `protocol\StdFileEditing\server` 都在，只有 `shell\open\command` 被本程序的
+    "残留 ProgId 清理"删掉了，导致用户选"画图"后被 Windows 判为异常应用并重置。
+    有 CLSID / 协议服务 / 其它 shell 动词的 ProgId 一律视为真实应用，
+    其 command 属于应用自身注册，恢复时绝不能再当"残留"删除。
+    """
+    if not prog_id:
+        return False
+    try:
+        tests = (
+            f"{prog_id}\\CLSID",
+            f"{prog_id}\\protocol\\StdFileEditing\\server",
+            f"{prog_id}\\shell\\edit\\command",
+            f"{prog_id}\\shell\\print\\command",
+        )
+        for sub in tests:
+            if _progid_key_exists(sub):
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def _progid_is_usable_as_appx(prog_id):
+    return _is_windows_appx_progid(prog_id)
+
+
+def _progid_is_usable(prog_id):
+    r"""该 ProgId 是否真能打开文件。
+
+    AppX 动态 ProgId 没有 shell\open\command（走 DelegateExecute），视为可用；
+    传统 ProgId 必须有非空 shell\open\command，否则是"空壳"。
+    审查 S3：读取走 HKLM + 交互用户 HKCU 两条显式路径，避免 TI 视角漏掉
+    per-user 应用的 open 命令。
+    """
+    if not prog_id:
+        return False
+    if _is_windows_appx_progid(prog_id):
+        return True
+    try:
+        cmd, _hive = _progid_verb_command(prog_id, "open")
+        if cmd:
+            # 审查 P2-06：命令存在不等于能打开——指向已卸载程序的死链必须识别出来，
+            # 否则用户"同意"后会被 Windows 判异常并重置，形成同意→重置→再弹窗循环。
+            exe = _progid_command_exe(cmd)
+            if exe:
+                try:
+                    if not _exe_exists(exe):
+                        return False
+                except Exception:
+                    return True
+            return True
+        # 无命令但有 DelegateExecute（COM 代理打开，非 AppX 的传统 ProgId）
+        for root, base in ((HKLM, "SOFTWARE\\Classes"),
+                           (hkcu_interactive_handle(), "Software\\Classes")):
+            try:
+                dv, _ = reg_read_value(root, f"{base}\\{prog_id}\\shell\\open\\command",
+                                       "DelegateExecute")
+            except Exception:
+                dv = None
+            if dv:
+                return True
+        # 兜底读 HKCR 合并视图（普通模式下等价于 HKCU 当前用户）
+        import winreg as _w
+        try:
+            k = _w.OpenKey(_w.HKEY_CLASSES_ROOT, f"{prog_id}\\shell\\open\\command")
+        except FileNotFoundError:
+            return False
+        try:
+            val = _w.QueryValueEx(k, "")[0]
+        finally:
+            _w.CloseKey(k)
+        return bool(val)
+    except Exception:
+        return True  # 读不到就当作可用，宁可弹窗询问，不做静默采纳
+
+
+def _progid_command_exe(cmd):
+    r"""从 shell 命令串里取出可执行文件路径（去引号、展开环境变量）。
+
+    审查 G8：旧实现对未加引号的命令直接 split(" ")[0]，`C:\Program Files\App\app.exe`
+    会被截成 `C:\Program`，进而被误判"死链"删掉真实应用的 open 命令。
+    现改为按可执行扩展名边界截取；解析不出就返回 None（调用方一律不删）。
+    """
+    if not cmd:
+        return None
+    s = str(cmd).strip()
+    if not s:
+        return None
+    exe = None
+    if s.startswith('"'):
+        end = s.find('"', 1)
+        exe = s[1:end] if end > 0 else s.strip('"')
+    else:
+        m = re.search(r'^(.*?\.(?:exe|com|bat|cmd|scr|msc))(?=["\s,])', s, re.I)
+        if m:
+            exe = m.group(1)
+    if not exe or not re.search(r'\.(?:exe|com|bat|cmd|scr|msc)$', exe, re.I):
+        return None
+    try:
+        exe = os.path.expandvars(exe).strip()
+    except Exception:
+        pass
+    return exe
+
+
+def _progid_is_external_new_assoc(prog_id):
+    """判断“基线无任何关联 → 当前新出现”的 ProgId 是否是真实的外部应用。
+
+    0.8.18-fix1：旧逻辑只要 baseline 没有 ProgId 就把“从无到有”的类关联
+    视为正常（防止误伤用户首次设置默认应用）。结果是：基线建立时尚未注册
+    的图片格式（.webp/.heic/.heif/.avif 等）后来被写入关联时永远不检测。
+    这里只在“ProgId 有 open 命令、exe 存在且不在 Windows 系统目录”时
+    认定值得上报；AppX/UWP、系统程序、空壳 ProgId 一律不报，避免误伤。
+    """
+    if not prog_id:
+        return False
+    try:
+        if _is_windows_appx_progid(prog_id):
+            return False
+        cmd, _hive = _progid_verb_command(prog_id, "open")
+        exe = _progid_command_exe(cmd)
+        if not exe or not os.path.exists(exe):
+            return False
+        return not ProcessEnforcer._is_system_path(exe)
+    except Exception:
+        return False
+
+
+def _progid_verb_command(prog_id, verb):
+    r"""读取某 ProgId 的某个动词命令（跨 HKLM / 用户 HKCU 两处）。
+
+    返回 (命令字符串, 所在 hive 名 "HKLM"/"HKCU")，都没有返回 (None, None)。
+    用 HKLM 显式路径而不是 HKCR：HKCR 是合并视图，写回时必须知道具体落在哪个
+    hive，否则会写到不确定的位置。
+    """
+    if not prog_id:
+        return None, None
+    import winreg as _w
+    pairs = (
+        ("HKLM", HKLM, f"SOFTWARE\\Classes\\{prog_id}\\shell\\{verb}\\command"),
+        ("HKCU", hkcu_interactive_handle(),
+         f"Software\\Classes\\{prog_id}\\shell\\{verb}\\command"),
+    )
+    for hive_name, root, path in pairs:
+        try:
+            val, _ = reg_read_value(root, path, "")
+        except Exception:
+            val = None
+        if val:
+            return val, hive_name
+    return None, None
+
+
+
+def _progid_heal_source(prog_id):
+    r"""为一个缺 open 命令的 ProgId 找回可复用的"打开"命令（规则驱动，无名单）。
+
+    依据：同一个 ProgId 下若还存在 edit / OLE server 命令，说明应用本身是
+    完整注册的，open 只是缺了一条，可直接复用那条命令（画图 PBrush 就是这种）。
+
+    2026-11-28 实测教训：绝不能从 print 动词借命令。regfile 的 print 命令是
+    `notepad.exe "%1"`，借过来就把 .reg 的默认打开方式从"注册表编辑器"改成了
+    "记事本"，属于实实在在的功能破坏，也导致程序自己改完又弹"被篡改"提示。
+    返回 (命令串, hive) 或 (None, None)；取不到就不动注册表。
+    """
+    for verb in ("edit",):
+        cmd, hive = _progid_verb_command(prog_id, verb)
+        if cmd:
+            exe = _progid_command_exe(cmd)
+            if exe and _exe_exists(exe):
+                return cmd, hive
+    # 最后兜底：OLE 服务端命令（mspaint.exe 这种只写了程序名）
+    import winreg as _w
+    for hive_name, root in (("HKLM", HKLM), ("HKCU", hkcu_interactive_handle())):
+        try:
+            srv, _ = reg_read_value(
+                root, f"{'SOFTWARE' if hive_name == 'HKLM' else 'Software'}\\Classes\\"
+                      f"{prog_id}\\protocol\\StdFileEditing\\server", "")
+        except Exception:
+            srv = None
+        if srv:
+            cmd = f'"{srv}" "%1"'
+            exe = _progid_command_exe(cmd)
+            if exe and _exe_exists(exe):
+                return cmd, hive_name
+    return None, None
+
+
+def _progid_is_healable(prog_id):
+    r"""缺 open 命令、但能从同 ProgId 的其它动词找回命令——可自愈。"""
+    if not prog_id or _is_windows_appx_progid(prog_id):
+        return False
+    if _progid_is_usable(prog_id):
+        return False
+    cmd, _hive = _progid_heal_source(prog_id)
+    return bool(cmd)
+
+
+def _progid_is_dead(prog_id):
+    r"""能否判定该 ProgId 是"真残留"（可以删它的 open 命令）。
+
+    2026-11-28 教训：旧实现只看"当前 ProgId 与基准不同"就删命令，把画图这种
+    真实应用的命令删了。现在判据收紧为三条同时成立才算残留：
+      1) 不是真实注册应用（无 CLSID / 协议服务 / 其它动词）；
+      2) 不是 AppX；
+      3) 它声明的打开程序在磁盘上根本不存在（删掉也不会影响任何能用的应用）。
+    其余情况一律不动别人的注册表，改为报告。
+    """
+    if not prog_id or _is_windows_appx_progid(prog_id):
+        return False
+    if _progid_is_registered_app(prog_id):
+        return False
+    cmd, _hive = _progid_verb_command(prog_id, "open")
+    if not cmd:
+        return False
+    exe = _progid_command_exe(cmd)
+    if not exe:
+        return False
+    try:
+        return not _exe_exists(exe)
+    except Exception:
+        return False
+
+
 class ProtectionEngine:
+    # 0.8.15：清单批量记账状态。放类属性，保证测试里用 __new__ 绕过 __init__
+    # 构造的引擎实例也能正常记账（否则 AttributeError 被吞、清单看起来没记上）。
+    _journal_defer_depth = 0
+    _journal_dirty = False
+    _journal_pending = 0
+
     ITEM_LABELS = {
         "hkcr_ext": "HKCR扩展名关联",
         "hkcu_ext": "HKCU扩展名关联",
@@ -449,7 +773,16 @@ class ProtectionEngine:
         self.baseline = baseline_mgr
         self._lock = threading.Lock()
         self.paused = False
-        self.allowed_this_cycle = set()  # 本周期用户同意的扩展名
+        # 0.8.10（审查 P0-01/P1-01/P1-02）：把每一次加锁/解锁记进 config["lock_journal"]，
+        # 启动清锁与退出解锁只处理清单内的键，绝不遍历整个基准重写 ACL。
+        try:
+            set_lock_journal_sink(self._record_lock_journal)
+        except Exception:
+            pass
+        # 修复(2026-11-16)：改为带过期的同意集合。原为 set + 每轮 clear()，
+        # 轮询间隔 2 秒 → "单次同意"只对 2 秒内那一次恢复生效，系统/商店随即
+        # 改回后下一轮又弹窗。改为 300 秒内视为已同意。
+        self.allowed_this_cycle = _TimedAllowSet(300.0)
         self.cooldown = {}  # ext -> timestamp, 冷却期内静默恢复不弹窗
         self._uc_fail_count = {}  # ext -> UserChoice恢复连续失败次数
         # 修复(2026-11-14 P0-3)：同一份"未变化"的差异不重复累计篡改次数。
@@ -457,7 +790,265 @@ class ProtectionEngine:
         # 判成"持续篡改"→升级打击+批量锁 ACL+弹窗（用户什么都没做，工具自己
         # 疯狂操作、被火绒拦截）。
         self._ext_last_sig = {}  # ext -> 上次记录的差异签名
+        # 修复(2026-11-17 P1)：以下两个属性此前只写在 MonitorThread.__init__，
+        # 却被 ProtectionEngine.check_extension / recover_extension 使用 →
+        # AttributeError 被按扩展名的 except 吞掉，UserChoice 场景整条检测/恢复
+        # 链当轮静默失效。属性归位到真正使用它的类。
+        self._uc_manual = {}      # ext -> 目标ProgId（已降级为"删键+类根默认"的登记）
+        # 修复(2026-11-26 P1)：UserChoice 重建"写入成功"不等于"Windows 接受"。
+        # 写 ProgId+Hash 后系统仍可能在之后的 Shell 解析中判 Hash 无效并删除整个
+        # 键；此前的实现重建成功即解除登记，一旦发生后删就落入"UC 丢失但类根默认
+        # 等于基准 → continue"的静默分支：用户默认应用已丢失、界面显示一致、且
+        # 永不重建。这里登记 (ProgId, 时间戳)，跨周期核对键是否仍在。
+        self._uc_rebuilt_pending = {}
+        self._warned_no_path = set()  # (key, root) 基准盲区只留痕一次
         self.UC_FAIL_THRESHOLD = 3  # 连续失败次数阈值，超过则判定Hash过期
+        # 0.8.15（审查 R-05）：批量加/解锁期间抑制逐条写盘，结束后统一保存一次。
+        self._journal_defer_depth = 0
+        self._journal_dirty = False
+        self._journal_pending = 0
+
+    def _record_lock_journal(self, ext, progid, locked, ok_cnt, sddl_map=None):
+        """记录本程序实际加/解锁的扩展名与 ProgId（P0-01；0.8.15 起按 ProgId 记账）。
+
+        修复(0.8.15 / 审查 R-01)：原实现每个扩展名只存一个 ProgId（`journal[key]["progid"]`），
+        加锁被覆盖或基准变更后旧 ProgId 彻底失联，退出/启动清锁又按 baseline 当前
+        ProgId 解锁 → 旧 ProgId 的 command ACL 永久残留（用户无法再改该关联）。
+        现同一扩展名记录 ProgId 列表：加锁追加、解锁只摘掉对应的那一个。
+        修复(R-05)：批量加/解锁期间（_journal_defer_depth>0）不逐条写盘。
+        修复(R-12)：超过上限不再按 ts 淘汰——被裁掉的正是"还没解掉的锁"。
+        P1-2：locked=True 时同时保存每个注册表位置的原始 SDDL（sddl_map），
+        解锁时按原样恢复；旧条目没有 sddl 时由解锁侧走保守默认 ACL。
+        """
+        old_config = None
+        try:
+            # P2-1：UI 线程的 save_settings 与监控线程的记账都会原地改
+            # self.baseline.config。统一用 BaselineManager 的 RLock 串行化
+            # "复制-修改-提交"，避免整份旧配置回滚覆盖用户刚改的设置。
+            _cfg_lock = getattr(self.baseline, "_lock", None)
+            if _cfg_lock is None:
+                import threading as _threading
+                _cfg_lock = _threading.RLock()
+            with _cfg_lock:
+                cfg = self.baseline.config
+                if self._journal_defer_depth <= 0:
+                    old_config = copy.deepcopy(cfg)
+                journal = cfg.setdefault("lock_journal", {})
+                if not isinstance(journal, dict):
+                    journal = {}
+                    cfg["lock_journal"] = journal
+                key = str(ext).lower()
+                p = str(progid or "")
+                entry = journal.get(key)
+                if not isinstance(entry, dict):
+                    entry = {}
+                progids = _journal_progids(entry)
+                snaps = entry.get("sddl")
+                if not isinstance(snaps, dict):
+                    snaps = {}
+                if locked and ok_cnt > 0:
+                    if p and p.lower() not in [x.lower() for x in progids]:
+                        progids.append(p)
+                    # P1-2：保留第一次加锁前的原始 SD。重复加锁时不能拿
+                    # "已经被本程序改过的 ACL"覆盖原留底。
+                    if isinstance(sddl_map, dict):
+                        for _path, _sddl in sddl_map.items():
+                            if _path and _sddl:
+                                snaps.setdefault(str(_path), str(_sddl))
+                    # 修复(0.8.15)：即使没有 ProgId（只锁了 UserChoice），也要留一条空清单项，
+                    # 否则启动/退出清锁找不到这个扩展名，UserChoice 的 ACL 会永久残留。
+                    entry["progids"] = progids
+                    entry["ts"] = round(time.time(), 1)
+                    if snaps:
+                        entry["sddl"] = snaps
+                    else:
+                        entry.pop("sddl", None)
+                    journal[key] = entry
+                elif not locked and ok_cnt > 0:
+                    progids = [x for x in progids if x.lower() != p.lower()]
+                    if isinstance(sddl_map, dict):
+                        for _path in sddl_map:
+                            snaps.pop(str(_path), None)
+                    if progids:
+                        entry["progids"] = progids
+                        entry["ts"] = round(time.time(), 1)
+                        if snaps:
+                            entry["sddl"] = snaps
+                        else:
+                            entry.pop("sddl", None)
+                        journal[key] = entry
+                    else:
+                        journal.pop(key, None)
+                if len(journal) > 5000:
+                    logger.error("锁定清单异常增长（%d 项）：可能存在未回收的 ACL 锁；"
+                                 "不再按时间淘汰（那会丢失解锁线索）", len(journal))
+                if old_config is None:
+                    self._journal_dirty = True
+                    self._journal_pending += 1
+                    if self._journal_pending >= 25:
+                        self.flush_journal_batch()  # 每 25 条先落盘，进程被杀也不丢线索
+                    return
+                if not self.baseline.save_config(previous_config=old_config):
+                    logger.error(f"锁定日志配置保存失败：{ext}，已回滚旧配置")
+        except Exception as e:
+            if old_config is not None:
+                self.baseline.config = old_config
+            logger.error(f"锁定日志更新失败：{ext}: {e}")
+
+    def _journal_sddl_map(self, ext):
+        """读取某扩展名在 lock_journal 里保存的原始 SDDL 映射（P1-2）。"""
+        try:
+            entry = (self.baseline.config.get("lock_journal", {}) or {}).get(str(ext).lower())
+            if isinstance(entry, dict) and isinstance(entry.get("sddl"), dict):
+                return {str(k): str(v) for k, v in entry["sddl"].items() if k and v}
+        except Exception:
+            pass
+        return {}
+
+    # ---------- 0.8.15：锁的生命周期（审查 R-01 / R-02 / R-05） ----------
+    def begin_journal_batch(self):
+        """进入批量加/解锁：此期间的清单变更先只改内存，结束后一次落盘。"""
+        self._journal_defer_depth += 1
+
+    def flush_journal_batch(self, force=False):
+        """批量中途落盘（崩溃安全）：每 25 条变更先写一次。
+
+        修复(0.8.15/R-05 的代价)：批量加锁只在结束时保存，进程中途被杀就会留下
+        "ACL 已锁、清单没记"的残留锁，正是 R-01 要消灭的情况。这里每 N 条先落盘，
+        结束(force=True)再统一保存一次。
+        """
+        if not self._journal_dirty:
+            return True
+        if not force and self._journal_pending < 25:
+            return True
+        self._journal_pending = 0
+        self._journal_dirty = False
+        try:
+            if self.baseline.save_config():
+                return True
+            logger.error("锁定清单批量保存失败：重启后可能按旧清单判断残留锁")
+        except Exception as e:
+            logger.error(f"锁定清单批量保存异常: {e}")
+        self._journal_dirty = True  # 未落盘，留给下一次保存重试
+        return False
+
+    def end_journal_batch(self):
+        """结束批量并统一落盘一次；返回是否保存成功。"""
+        if self._journal_defer_depth > 0:
+            self._journal_defer_depth -= 1
+        if self._journal_defer_depth > 0:
+            return True
+        return self.flush_journal_batch(force=True)
+
+    def _journal_targets(self, ext):
+        """该扩展名在清单里记录过的所有 ProgId（含旧格式单值）。"""
+        try:
+            entry = (self.baseline.config.get("lock_journal", {}) or {}).get(str(ext).lower())
+        except Exception:
+            entry = None
+        return _journal_progids(entry)
+
+    def _progid_refs(self):
+        """ProgId -> 仍引用该锁的扩展名集合（R-02 的引用计数）。
+
+        ACL 锁落在 ProgId 的 command 键上，同一 ProgId 可能被多个扩展名共用；
+        解锁前必须知道"还有谁在用"，否则同意一个扩展名会把别人的锁一起解掉。
+        """
+        refs = {}
+
+        def _add(pid, e):
+            if not pid:
+                return
+            refs.setdefault(str(pid).lower(), set()).add(str(e).lower())
+
+        try:
+            cfg = self.baseline.config or {}
+            for e, ent in (cfg.get("lock_journal", {}) or {}).items():
+                for pid in _journal_progids(ent):
+                    _add(pid, e)
+            for e, pid in (cfg.get("locked_defaults", {}) or {}).items():
+                _add(pid, e)
+            for e in (cfg.get("global_lock_exts", []) or []):
+                snap = self.baseline.baseline.get(e, {})
+                _add(_get_prog_id_from_baseline(snap) if isinstance(snap, dict) else None, e)
+        except Exception:
+            pass
+        return refs
+
+    def release_extension_locks(self, ext, progid=None, extra_progids=(), force=False,
+                                ignore_exts=()):
+        """解除某扩展名的 ACL 锁，并清掉清单里记录的旧 ProgId（R-01）。
+
+        force=False 时按引用计数判断：该 ProgId 仍被其它锁定项引用（共享 ProgId，
+        如 .txt/.md 都指向 txtfile）就保留 ACL 并记日志，避免"同意一个、解开一片"（R-02）。
+        ignore_exts：同批一起释放的扩展名，它们的引用不算数（启动清锁/退出解锁用）。
+        返回 (成功位置数, 总位置数, 被保留的共享锁说明列表)。
+        """
+        key = str(ext).lower()
+        targets = list(self._journal_targets(ext))
+        for pid in [progid] + list(extra_progids):
+            if pid and str(pid).lower() not in [t.lower() for t in targets]:
+                targets.append(str(pid))
+        if not targets:
+            # 清单里没有 ProgId（UserChoice-only 锁，或旧格式空值）：仍要解一次，
+            # 否则 ext 的 UserChoice ACL 永远清不掉。
+            try:
+                snap = self.baseline.baseline.get(ext, {})
+                pid = _get_prog_id_from_baseline(snap) if isinstance(snap, dict) else None
+            except Exception:
+                pid = None
+            targets = [pid]
+        refs = self._progid_refs()
+        ignore = {str(e).lower() for e in ignore_exts}
+        ok_total = 0
+        total_all = 0
+        skipped = []
+        fail_details = []
+        # 单次解除多个 ProgId 时也只写一次清单（R-05）；已在批量里则不加嵌套。
+        own_batch = self._journal_defer_depth <= 0
+        if own_batch:
+            self.begin_journal_batch()
+        try:
+            _sddl_map = self._journal_sddl_map(key)
+            for pid in targets:
+                others = refs.get(str(pid).lower(), set()) - {key} - ignore
+                if others and not force:
+                    skipped.append(f"{pid}（仍被 {'、'.join(sorted(others)[:3])} 使用）")
+                    continue
+                ok, total, _dets = unlock_all_protected_keys(ext, pid, _sddl_map)
+                ok_total += ok
+                total_all += total
+                if _dets and ok < total:
+                    fail_details.append(str(_dets))
+        finally:
+            if own_batch:
+                self.end_journal_batch()
+        if skipped:
+            log_event(ext, "解锁", "保留共享锁",
+                      "; ".join(skipped) + "；未清除 ACL（这些扩展名的保护仍然有效）")
+        try:
+            self._last_unlock_details[key] = "; ".join(fail_details)[:800]
+        except Exception:
+            pass
+        return ok_total, total_all, skipped
+
+    def release_batch_locks(self, exts, force=True):
+        """批量解锁一组扩展名；批量期间清单只落盘一次（R-05）。"""
+        ok_total = 0
+        self.begin_journal_batch()
+        try:
+            for key in sorted({str(e).lower() for e in exts}):
+                ok, _total, _skip = self.release_extension_locks(key, force=force)
+                ok_total += ok
+        finally:
+            self.end_journal_batch()
+        return ok_total
+
+    def get_lock_journal(self):
+        try:
+            return dict(self.baseline.config.get("lock_journal", {}) or {})
+        except Exception:
+            return {}
 
     def is_in_cooldown(self, ext):
         """检查扩展名是否在冷却期内"""
@@ -482,6 +1073,18 @@ class ProtectionEngine:
     def reset_uc_failure(self, ext):
         """重置 UserChoice 恢复失败计数（恢复成功时调用）"""
         self._uc_fail_count.pop(ext, None)
+
+    def _uc_pending(self):
+        """重建待确认登记表。
+
+        修复(2026-11-26)：兼容未经 __init__ 构造的实例（测试夹具用
+        __new__ + 属性注入），避免新属性在旧对象上 AttributeError，
+        把整条 UserChoice 检测链按扩展名异常吞掉。"""
+        _m = getattr(self, "_uc_rebuilt_pending", None)
+        if _m is None:
+            _m = {}
+            self._uc_rebuilt_pending = _m
+        return _m
 
     def handle_uc_hash_expiry(self, ext):
         """将无法可靠重建的 UserChoice 回退到基准中的类关联。
@@ -553,15 +1156,13 @@ class ProtectionEngine:
                 reg_write_value(user_hkcu, f"Software\\Classes\\{ext}\\OpenWithProgids",
                                 target_progid, "", winreg.REG_SZ)
 
-                changed = False
-                for key in ("userchoice_progid", "userchoice_hash"):
-                    item = bl.get(key)
-                    if isinstance(item, dict) and item.get("value") is not None:
-                        item["value"] = None
-                        item["type"] = None
-                        changed = True
-                if changed:
-                    self.baseline.save()
+                # 修复(2026-11-16)：改为走 BaselineManager.clear_userchoice——
+                # 原实现直接改 bl 字典再 save()，改字段发生在基准锁之外
+                # （engine 的 _lock 不等于 baseline._lock）：监控线程正在
+                # save() 序列化基准时另一线程插入修改，可能抛
+                # "dictionary changed size during iteration" 或写出半新半旧的基准。
+                if self.baseline.clear_userchoice(ext):
+                    log_event(ext, "UserChoice", "基准已同步", "按系统回退清空基准中的UserChoice记录")
                 log_event(ext, "UserChoice", "系统回退已验证",
                           f"ProgId={target_progid}; 删除方式={delete_method}; "
                           "原用户级默认选择未恢复")
@@ -570,7 +1171,251 @@ class ProtectionEngine:
                 return False
 
         self.reset_uc_failure(ext)
+        # 修复(2026-11-26 P1)：系统回退已完成，重建待确认记录随之失效，
+        # 否则后续检测会把"已回退到无 UC"误判为"重建后被删除"并重复登记。
+        self._uc_pending().pop(ext, None)
         return True
+
+    def ensure_progid_open_command(self, prog_id, reason=""):
+        r"""给任意"缺 open 命令但应用本身完整"的 ProgId 补回 open 命令。
+
+        规则驱动、无名字名单（0.8.8）：能从同一 ProgId 的 edit / print / OLE 服务端
+        命令取到可执行路径且该 exe 存在，就复用那条命令补 open。取不到就什么都不写。
+        这是"恢复应用注册完整性"，不是"猜一个 ProgId 强塞给系统"。
+        """
+        if not prog_id:
+            return False
+        try:
+            if _progid_is_usable(prog_id):
+                return True
+            cmd, hive = _progid_heal_source(prog_id)
+            if not cmd:
+                return False
+            import winreg as _w
+            wrote = False
+            if hive == "HKLM":
+                wrote = reg_write_value(
+                    HKLM, f"SOFTWARE\\Classes\\{prog_id}\\shell\\open\\command",
+                    "", cmd, _w.REG_SZ)
+            # 2026-11-28 实测：原实现无论 HKLM 是否写成功都再写一份 HKCU 覆盖，
+            # 每次自愈都会新增一条用户级命令（检测端随即报“HKCU 打开命令被改”）。
+            # 只有 HKLM 写不进（非提权场景）或来源本来就是 HKCU 时才写用户覆盖。
+            if (not wrote) or hive == "HKCU":
+                try:
+                    wrote_u = reg_write_value(
+                        hkcu_interactive_handle(),
+                        f"Software\\Classes\\{prog_id}\\shell\\open\\command",
+                        "", cmd, _w.REG_SZ)
+                    wrote = wrote or wrote_u
+                except Exception:
+                    pass
+            if _progid_is_usable(prog_id):
+                log_event(prog_id, "应用注册", "自愈",
+                          f"open 命令缺失，已按 {hive} 的其它动词命令补回: {cmd}"
+                          + (f"（触发:{reason}）" if reason else ""))
+                return True
+            log_event(prog_id, "应用注册", "自愈失败",
+                      f"尝试补回 open 命令失败（写={wrote}, 来源={hive}）: {cmd}")
+            return False
+        except Exception as exc:
+            log_event(str(prog_id), "应用注册", "自愈异常", str(exc)[:100])
+            return False
+
+    def audit_app_registration(self):
+        r"""启动时的只读注册完整性审计 + 按规则自愈（0.8.8）。
+
+        审计对象不写死名单：基准里记录的所有 ProgId、单扩展名锁定表里的 ProgId。
+        对其中"缺 open 命令"的：能按规则找回命令的自愈；找不回只报告，不动注册表。
+        这样任何被旧版误删的应用都会按同一条规则被找出来，而不是靠我事先知道它的名字。
+        """
+        cands = []
+        seen = set()
+
+        def _add(p):
+            if not p or not isinstance(p, str):
+                return
+            if _is_windows_appx_progid(p):
+                return
+            k = p.lower()
+            if k in seen:
+                return
+            seen.add(k)
+            cands.append(p)
+
+        try:
+            for _ext, bl in list(self.baseline.baseline.items()):
+                if not isinstance(bl, dict):
+                    continue
+                for key in ("userchoice_progid", "hkcr_ext", "hkcu_ext", "hklm_ext"):
+                    item = bl.get(key)
+                    if isinstance(item, dict) and item.get("value"):
+                        _add(str(item["value"]))
+        except Exception:
+            pass
+        try:
+            for _ext, p in (self.baseline.config.get("locked_defaults", {}) or {}).items():
+                _add(str(p))
+        except Exception:
+            pass
+        missing, healed = [], []
+        for prog in cands:
+            try:
+                if _progid_is_usable(prog):
+                    continue
+                missing.append(prog)
+                if self.ensure_progid_open_command(prog, "启动审计"):
+                    healed.append(prog)
+            except Exception:
+                continue
+        try:
+            log_event("系统", "应用注册", "启动审计",
+                      f"检查 {len(cands)} 个 ProgId；缺 open 命令 {len(missing)} 个；"
+                      f"按规则自愈 {len(healed)} 个"
+                      + (f"；仍不可用: {', '.join(missing[:8])}" if missing else ""))
+        except Exception:
+            pass
+        # 2026-11-28 实测：自愈写回的 open 命令会被下一轮检测判成"被篡改"，
+        # 启动时连弹三个提示（.reg/.ttc/.ttf）。自愈属于程序自身的修复动作，
+        # 完成后立刻把相关扩展名的基准同步为当前状态，避免自吓自己。
+        if healed:
+            try:
+                self._sync_baseline_after_heal(healed)
+            except Exception as exc:
+                log_event("系统", "应用注册", "自愈同步基准失败", str(exc)[:100])
+        return healed
+
+    def _sync_baseline_after_heal(self, healed_progids):
+        """把被自愈影响到的扩展名基准同步为当前值（不弹窗、只记日志）。"""
+        targets = {str(p).lower() for p in (healed_progids or []) if p}
+        if not targets:
+            return 0
+        exts = []
+        try:
+            items = list(self.baseline.baseline.items())
+        except Exception:
+            return 0
+        for ext, bl in items:
+            if not isinstance(bl, dict):
+                continue
+            for key in ("userchoice_progid", "hkcr_ext", "hkcu_ext", "hklm_ext"):
+                item = bl.get(key)
+                if isinstance(item, dict) and item.get("value") \
+                        and str(item["value"]).lower() in targets:
+                    exts.append(ext)
+                    break
+        if not exts:
+            return 0
+        try:
+            count = self.baseline.update_selected_extensions(exts)
+            log_event("系统", "应用注册", "自愈同步基准",
+                      f"同步 {count} 个扩展名（自愈不视为篡改）")
+            return count
+        except Exception as exc:
+            log_event("系统", "应用注册", "自愈同步基准失败", str(exc)[:100])
+            return 0
+
+    def repair_app_registration(self, reason="启动"):
+        """兼容旧调用名：等同 audit_app_registration()。"""
+        return self.audit_app_registration()
+
+    def repair_legacy_font_heal(self):
+        """0.8.10 曾把 .ttf/.ttc 的 open 命令按 print 动词补成 fontview.exe，
+        但当时没有同步基准，升级后会被当成"被篡改"再弹一次。这里只处理这一种
+        可确认的签名（基准三条命令全空 + 当前命令就是 fontview.exe），同步后即
+        不再命中；其它命令一律不静默采纳。返回同步条数。"""
+        exts = []
+        for ext in (".ttf", ".ttc"):
+            try:
+                bl = self.baseline.baseline.get(ext)
+                if not isinstance(bl, dict):
+                    continue
+                if any(((bl.get(k) or {}).get("present") or (bl.get(k) or {}).get("value"))
+                       for k in ("hkcr_command", "hkcu_command", "hklm_command")):
+                    continue
+                snap = snapshot_extension(ext)
+                for k in ("hkcr_command", "hkcu_command", "hklm_command"):
+                    val = (snap.get(k) or {}).get("value")
+                    if val and str(val).lower().strip().endswith('fontview.exe /p %1'):
+                        exts.append(ext)
+                        break
+            except Exception:
+                continue
+        if not exts:
+            return 0
+        try:
+            n = self.baseline.update_selected_extensions(exts)
+            log_event("系统", "基准修复", "同步历史自愈",
+                      f"同步 {n} 个字体扩展名的基准（0.8.10 自愈遗留，不告警）")
+            return n
+        except Exception:
+            return 0
+
+    def repair_dead_baseline(self):
+        r"""启动时修复"空壳 ProgId"基准（2026-11-28 用户实测反馈）。
+
+        实测：基准里 .bmp/.jpg 的 UserChoice ProgId 是 `PBrush`，而本机 PBrush
+        已无 `shell\open\command`（空壳），双击反而打不开。旧逻辑在检测到差异时
+        把当前值"静默采纳"进基准——用户改 照片→画图 就被这一条吞掉，表现为
+        "改了不提示"；而基准一旦被改，深度扫描前后结果又不一致。
+
+        现改为：启动时（监控开始前）把空壳基准修成系统当前真实关联，之后所有
+        变化一律按"基准 vs 当前"比对并弹窗，不再在运行期静默采纳。
+
+        返回修复条数。"""
+        fixed = 0
+        try:
+            items = list(self.baseline.baseline.items())
+        except Exception:
+            return 0
+        try:
+            _uhkcu = hkcu_interactive_handle()
+        except Exception:
+            _uhkcu = None
+        for ext, bl in items:
+            try:
+                if not isinstance(bl, dict):
+                    continue
+                _uc = bl.get("userchoice_progid") or {}
+                uc_progid = _uc.get("value") if isinstance(_uc, dict) else None
+                if not uc_progid or _progid_is_usable(uc_progid):
+                    continue
+                cur_uc, cur_hash = None, None
+                if _uhkcu is not None:
+                    cur_uc = reg_read_value(
+                        _uhkcu, f"{USERCHOICE_BASE}\\{ext}\\UserChoice", "ProgId")[0]
+                    cur_hash = reg_read_value(
+                        _uhkcu, f"{USERCHOICE_BASE}\\{ext}\\UserChoice", "Hash")[0]
+                target = cur_uc if (cur_uc and _progid_is_usable(cur_uc)) else None
+                if not target:
+                    try:
+                        target = read_hkcr_effective(ext, "")[0]
+                    except Exception:
+                        target = None
+                if not target or not _progid_is_usable(target):
+                    continue
+                bl["userchoice_progid"] = {"value": target, "read_ok": True}
+                if cur_uc and str(cur_uc).lower() == str(target).lower():
+                    bl["userchoice_hash"] = {"value": cur_hash, "read_ok": True}
+                else:
+                    # 采用类默认值（并非用户 UserChoice）：清掉旧的 UC 记录，
+                    # 避免拿一个不属于该 ProgId 的 Hash 去比对
+                    bl["userchoice_hash"] = {"value": None, "read_ok": True}
+                fixed += 1
+                log_event(ext, "UserChoice", "基准修复",
+                          f"空壳 ProgId {uc_progid} 已替换为当前有效关联 {target}")
+            except Exception as exc:
+                log_event(ext, "UserChoice", "基准修复异常", str(exc)[:120])
+                continue
+        if fixed:
+            try:
+                _saved = self.baseline.save()
+            except Exception as _se:
+                _saved = False
+                logger.error(f"空壳 ProgId 基准修复保存异常: {_se}")
+            log_event("SYSTEM", "基准修复", "完成" if _saved else "完成但未落盘",
+                      f"修复 {fixed} 个空壳 ProgId 基准项"
+                      + ("" if _saved else "；基准保存失败，重启后可能重复修复"))
+        return fixed
 
     def check_extension(self, ext):
         """
@@ -580,7 +1425,12 @@ class ProtectionEngine:
         Hash 重计算等导致的误报，同时补充检测“新 ProgId command”。
         """
         bl = self.baseline.baseline.get(ext)
-        if not bl:
+        # 0.8.18-fix1：空字典/空快照不能直接跳过。旧逻辑 `if not bl: return []`
+        # 让“基准存在但所有位置都没有关联”的扩展名永久失明：程序后来第一次
+        # 写入 Classes 默认值时，check_extension 直接返回空，深层扫描也因为它
+        # 已在 baseline 键里而不算“新扩展名”。这里只拒绝非字典的坏数据，
+        # 空快照继续走下面的“从无到有”比对。
+        if not isinstance(bl, dict):
             return []
 
         bl_uc_progid = bl.get("userchoice_progid", {}).get("value")
@@ -596,15 +1446,44 @@ class ProtectionEngine:
             if isinstance(_it, dict) and _it.get("value"):
                 _bl_prog_early = _it["value"]
                 break
+        # 0.8.18-fix1：基线“没有任何关联 ProgId”不等于“这个扩展名永远不用保护”。
+        # 只要当前 HKCR 有效默认值是一个真实的外部应用（有 open 命令、exe 不在
+        # Windows 目录），就允许后续镜像位置比对报差异；否则 .webp/.heic/.heif
+        # 这类基线时未注册、后来首次写入关联的格式会永久漏检。
+        _new_unbaselined_assoc = bool(
+            not _bl_prog_early
+            and hkcr_default
+            and _progid_is_external_new_assoc(hkcr_default)
+        )
         uc_path = f"{USERCHOICE_BASE}\\{ext}\\UserChoice"
         # UserChoice 必须用交互用户句柄读：star import 的 HKCU 在 TI 重映射后仍是
         # SYSTEM 的 .DEFAULT（无 FileExts），读不到用户真实 UserChoice（10-17 实锤）
         _uhkcu = hkcu_interactive_handle()
         cur_uc_progid = reg_read_value(_uhkcu, uc_path, "ProgId")[0]
         cur_uc_hash = reg_read_value(_uhkcu, uc_path, "Hash")[0]
+        # 修复(2026-11-26 P1)：重建后的存活对账。重建只证明"写进去了"，
+        # Windows 判 Hash 无效时会删除整个 UserChoice 键。确认键仍在（≥30 秒，
+        # 覆盖 Explorer 重新解析窗口）才解除登记；发现消失/被改写则登记
+        # _uc_manual，让下方 751 分支如实上报"用户的默认应用选择已丢失"。
+        _pending_map = self._uc_pending()
+        _pending = _pending_map.get(ext)
+        if _pending is not None:
+            _pend_ok = (cur_uc_progid is not None
+                        and str(cur_uc_progid).lower() == str(_pending[0]).lower())
+            if _pend_ok:
+                if time.time() - _pending[1] >= 30.0:
+                    _pending_map.pop(ext, None)
+                    self._uc_manual.pop(ext, None)
+            else:
+                _pending_map.pop(ext, None)
+                self._uc_manual[ext] = _pending[0]
+                log_event(ext, "UserChoice", "重建后被系统回退",
+                          "自算 Hash 未被 Windows 接受，UserChoice 已被删除/改写；"
+                          "用户原默认应用选择需在系统设置中重新选择")
         uc_is_system_default = (
             uc_baseline_none and cur_uc_progid is not None
-            and hkcr_default is not None and cur_uc_progid == hkcr_default
+            and hkcr_default is not None
+            and str(cur_uc_progid).lower() == str(hkcr_default).lower()
         )
         # 基线无 UserChoice + 当前有：不能直接判"从无到有篡改"——正常用户的默认应用
         # 选择同样表现为"从无到有"（出厂/旧基线的 UserChoice 是 SYSTEM 视角快照，
@@ -621,7 +1500,10 @@ class ProtectionEngine:
                     _bl_assoc = _it["value"]
                     break
             if _bl_assoc:
-                uc_is_normal_choice = (cur_uc_progid == _bl_assoc)
+                # ProgId 在 Windows 语义上不区分大小写，按字节比会让
+                # 仅大小写不同的正常选择被判成劫持（误恢复）
+                uc_is_normal_choice = (str(cur_uc_progid).lower()
+                                       == str(_bl_assoc).lower())
             else:
                 # 基线无任何关联 ProgId：无法判定，视为正常不自动恢复
                 uc_is_normal_choice = True
@@ -643,11 +1525,36 @@ class ProtectionEngine:
             except Exception:
                 pass
 
+        # 修复(2026-11-28 P1 误报)：Windows 商店应用（AppX/UWP）接管 UserChoice。
+        # 实锤日志：设完基准 13 秒后 .jpg 报 "PBrush->AppX43hn..."（照片应用接管），
+        # 被当篡改恢复；又因重建 Hash 抛 NameError 删键，用户看到"又篡改、又需重选"。
+        # 2026-11-28 二次修订（用户实测反馈）：原规则"只要新值像 AppX 就静默同步"过宽，
+        # 把用户在 照片/3D画图/画图 之间正常切换的弹窗也吞掉了。现收窄为：
+        #   仅当"基准里的 ProgId 已是空壳（无 open command 且非 AppX）"时才采纳当前值，
+        # 因为恢复一个打不开文件的 ProgId 只会把关联弄坏（本机 PBrush 实测无 open command）。
+        # 其余任何 UserChoice 变化一律照常比对 → 走弹窗询问，由用户决定。
+        bl_class_assoc = ((bl.get("hkcr_ext") or {}).get("value")
+                          or (bl.get("hklm_ext") or {}).get("value"))
+        # 2026-11-28 三次修订（用户实测"改了不提示"）：
+        # 原"空壳基准就静默采纳当前"的规则被彻底关闭——它把用户 照片→画图 的改动
+        # 直接写进基准，既不弹窗、深度扫描也再查不出差异。现在空壳基准改由
+        # ProtectionEngine.repair_dead_baseline() 在启动时一次性修正；
+        # 运行期任何 UserChoice 变化都按普通差异上报 → 弹窗由用户决定。
+        uc_is_appx_takeover = False
+
         mismatches = []
         # 修复(A2)：hash 豁免比对也必须读交互用户句柄；star-import 的 HKCU
         # 在 TI 重映射后指向 SYSTEM .DEFAULT，读到 None 会让该豁免永远不生效
-        cur_uc_progid_for_hash = reg_read_value(hkcu_interactive_handle(), uc_path, "ProgId")[0]
-        uc_progid_matches = (cur_uc_progid_for_hash == bl_uc_progid)
+        # 修复(2026-11-26 P3)：上面已用同一句柄、同一路径读过 UC ProgId，
+        # 此处重复读一次属无谓开销（1284 项 × 2 秒周期）。直接复用本轮快照。
+        cur_uc_progid_for_hash = cur_uc_progid
+        # 修复(2026-11-16)：ProgId 不区分大小写，按字节比会让"只差大小写"的正常
+        # 状态失去 Hash 豁免，被误判为不一致并触发无谓恢复。
+        uc_progid_matches = (
+            (cur_uc_progid_for_hash is None and bl_uc_progid is None)
+            or (cur_uc_progid_for_hash is not None and bl_uc_progid is not None
+                and str(cur_uc_progid_for_hash).lower() == str(bl_uc_progid).lower())
+        )
 
         # 用快照遍历，避免并发(主线程update_extension等)修改bl时
         # 抛 "dictionary changed size during iteration"
@@ -664,7 +1571,8 @@ class ProtectionEngine:
                 if key not in ("userchoice_progid", "userchoice_hash"):
                     continue
 
-            if (uc_is_system_default or uc_is_normal_choice or uc_is_current_assoc) and key in ("userchoice_progid", "userchoice_hash"):
+            if (uc_is_system_default or uc_is_normal_choice or uc_is_current_assoc
+                    or uc_is_appx_takeover) and key in ("userchoice_progid", "userchoice_hash"):
                 continue
 
             if key == "userchoice_hash" and uc_progid_matches and bl_uc_progid is not None:
@@ -678,6 +1586,9 @@ class ProtectionEngine:
                 uc_path_fixed = f"{USERCHOICE_BASE}\\{ext}\\UserChoice"
                 uc_name = "ProgId" if key == "userchoice_progid" else "Hash"
                 cur_val, cur_type = reg_read_value(hkcu_interactive_handle(), uc_path_fixed, uc_name)
+                if key == "userchoice_progid" and cur_val is not None:
+                    # 用户/系统已重新建立了 UserChoice：撤销"需手动重选"登记
+                    self._uc_manual.pop(ext, None)
             else:
                 if root_name is None:
                     continue
@@ -690,6 +1601,14 @@ class ProtectionEngine:
                         continue
                 path = bl_item.get("path", "")
                 if not path:
+                    # 修复(2026-11-16)：基准有值却无路径 → 该位置永远不检测。
+                    # 不再完全静默，留痕一次（只报一次，避免每轮刷日志）。
+                    if bl_item.get("value") is not None:
+                        _wkey = (key, str(root_name))
+                        if _wkey not in self._warned_no_path:
+                            self._warned_no_path.add(_wkey)
+                            log_event(ext, "检测", "基准盲区",
+                                      f"{key} 基准有值但无路径(root={root_name})，该位置不参与检测")
                     continue
                 name = bl_item.get("name", "")
                 if str(root_name) == "HKCR" and _priv.hkcu_is_remapped():
@@ -722,6 +1641,12 @@ class ProtectionEngine:
                     if (key == "userchoice_progid"
                             and hkcr_default
                             and str(hkcr_default).lower() == str(bl_val).lower()):
+                        # 修复(2026-11-16)：仅"程序写入/系统归一"的正常场景才允许按
+                        # "类根默认已等于基准"放过；若此前曾因 Hash 写回失败删过
+                        # UserChoice（_uc_manual 有登记），用户的默认应用选择已丢失，
+                        # 必须继续报差异让界面显示，不能静默显示"一致"。
+                        if self._uc_manual.get(ext):
+                            mismatches.append((key, bl_val, None, None))
                         continue
                     if key == "userchoice_hash":
                         continue
@@ -738,8 +1663,13 @@ class ProtectionEngine:
                 # 用户或 Windows 合法地把默认应用设到当前有效 ProgId 时，
                 # 基线为空/None 与当前值“有值”并不构成篡改；例如 .1 处于
                 # 系统默认/用户默认且与有效 ProgId 一致时，必须视作正常状态。
-                if cur_val == hkcr_default or (current_prog_id and cur_val == current_prog_id):
-                    continue
+                # 0.8.18-fix1 例外：基线完全没有关联、当前 HKCR 默认值是一个
+                # 真实外部应用时，不适用这条豁免——这正是 .webp/.heic 等
+                # “基线时未注册、后来被写入”的漏检场景。
+                if not _new_unbaselined_assoc:
+                    if (hkcr_default is not None and str(cur_val).lower() == str(hkcr_default).lower()) \
+                            or (current_prog_id and str(cur_val).lower() == str(current_prog_id).lower()):
+                        continue
             # 修复(2026-11-14 误报)：hkcr_ext/hkcu_ext/hklm_ext 是同一关联在三个
             # 位置的镜像，Windows 会自己补写 HKCU\Software\Classes\<ext> 等副本。
             # 只要"当前有效 ProgId"仍等于基线 ProgId，用户可见的打开方式没有变，
@@ -749,8 +1679,20 @@ class ProtectionEngine:
                     and _bl_prog_early and current_prog_id
                     and str(current_prog_id).lower() == str(_bl_prog_early).lower()):
                 continue
-            if not self._values_equal(bl_val, cur_val, bl_type, cur_type):
+            if not self._values_equal(bl_val, cur_val, bl_type, cur_type,
+                                      ignore_case=(key != "userchoice_hash")):
                 mismatches.append((key, bl_val, cur_val, cur_type))
+
+        # 修复(2026-11-28)：系统商店应用接管的基准同步。同步失败不阻断检测，
+        # 但会每轮再记一次日志（可见），不静默。
+        if uc_is_appx_takeover and cur_uc_progid:
+            try:
+                self.baseline.set_userchoice(ext, cur_uc_progid, cur_uc_hash)
+                log_event(ext, "UserChoice", "基准应用已失效，采纳当前",
+                          f"基准 {bl_uc_progid} 已无打开命令（空壳 ProgId），"
+                          f"当前 {cur_uc_progid} 可用；类关联未变，同步基准（不自动恢复）")
+            except Exception as _ax:
+                log_event(ext, "UserChoice", "系统归一同步失败", repr(_ax))
 
         bl_prog_id = None
         for key in ("userchoice_progid", "hkcu_ext", "hkcr_ext", "hklm_ext"):
@@ -760,7 +1702,21 @@ class ProtectionEngine:
                 break
 
         cur_prog_id = current_prog_id
-        if cur_prog_id and bl_prog_id and cur_prog_id != bl_prog_id:
+        # 修复(2026-11-16)：同上，大小写差异不算"换成了新 ProgId"，否则会凭空
+        # 生成一条 new_progid_command 差异，触发恢复/弹窗。
+        # 0.8.18-fix1：基线没有 ProgId、但当前新出现外部应用关联时，也要走
+        # 这里补报 new_progid_command；旧条件要求 bl_prog_id 为真，恰好把
+        # “从无到有”的命令植入漏掉。
+        if cur_prog_id and (not bl_prog_id or str(cur_prog_id).lower() != str(bl_prog_id).lower()) \
+                and (bl_prog_id or _new_unbaselined_assoc):
+            # 0.8.8：比对前先修两边 ProgId 的注册完整性。否则"缺 open 命令"的应用
+            # 会被 Windows 判异常并重置，把真实差异掩盖成"系统自己改回去"。
+            try:
+                for _p in (cur_prog_id, bl_prog_id):
+                    if _p and not _is_windows_appx_progid(_p) and not _progid_is_usable(_p):
+                        self.ensure_progid_open_command(_p, f"检测 {ext} 时的完整性检查")
+            except Exception:
+                pass
             for root_name, reg_path in (
                 ("HKCU", f"Software\\Classes\\{cur_prog_id}\\shell\\open\\command"),
                 ("HKCR", f"{cur_prog_id}\\shell\\open\\command"),
@@ -779,7 +1735,7 @@ class ProtectionEngine:
 
         return mismatches
 
-    def _values_equal(self, v1, v2, t1, t2):
+    def _values_equal(self, v1, v2, t1, t2, ignore_case=True):
         """比较两个注册表值是否相等。
         修复(A6)：同值不同类型（如 REG_SZ vs REG_EXPAND_SZ 混用导致的打开行为
         差异）此前不视为不一致——现当两类型均可判定且不同时判为不一致。
@@ -800,8 +1756,65 @@ class ProtectionEngine:
             pass
         # 字符串比较（忽略末尾空字符差异）
         if isinstance(v1, str) and isinstance(v2, str):
-            return v1.rstrip('\x00') == v2.rstrip('\x00')
+            _a = v1.rstrip('\x00')
+            _b = v2.rstrip('\x00')
+            # ProgId / 路径在 Windows 语义上不区分大小写，按字节比会让"只是大小写
+            # 不同"的关联被判成篡改 → 反复恢复。UserChoice Hash 是 Base64，必须
+            # 区分大小写，调用方对 userchoice_hash 传 ignore_case=False。
+            if ignore_case:
+                return _a.lower() == _b.lower()
+            return _a == _b
         return v1 == v2
+
+    def _rebuild_userchoice_with_hash(self, ext, progid, attempts=3):
+        """按 Windows 校验规则真正重建 UserChoice：删旧键 → 写 ProgId → 算 Hash → 写 Hash。
+
+        修复(2026-11-16)：原实现只保证"算 Hash 那一刻"与 ProgId 同一分钟，写完 Hash
+        之后不再复核——Windows 校验用的是 UserChoice 键自身的 LastWriteTime，
+        写 Hash 这一步本身可能跨分钟。一旦跨分钟，Hash 的时间戳与键时间戳不在同一
+        分钟，Windows 判定无效并删除整个 UserChoice 键（用户的选择就此丢失）。
+        现改为"写 ProgId → 按当前分钟算 Hash（uc_minute_to_ft100）→ 写 Hash →
+        复核分钟未变"，跨分钟就重试（最多 attempts 轮，每轮先删键重写）。
+        返回 (ok, detail)；任一步失败返回 False，由调用方回退。
+        """
+        if not progid:
+            return False, "无目标ProgId"
+        try:
+            _uhkcu = hkcu_interactive_handle()
+            _uc_path = f"{USERCHOICE_BASE}\\{ext}\\UserChoice"
+            _last = "未知"
+            for _attempt in range(max(1, int(attempts))):
+                # 旧键里可能残留失效 Hash，先删掉重建，避免干扰后续校验
+                try:
+                    reg_delete_key(_uhkcu, _uc_path)
+                except Exception:
+                    pass
+                if not reg_write_value(_uhkcu, _uc_path, "ProgId", progid, winreg.REG_SZ):
+                    return False, "写ProgId失败"
+                # 以 ProgId 写入后的这一分钟为准（键的 LastWriteTime 由写入动作决定）
+                _minute = int(time.time() // 60)
+                _ft = uc_minute_to_ft100(_minute)
+                _hash = compute_userchoice_hash(ext, progid, _ft) if _ft else None
+                if not _hash:
+                    return False, "算Hash失败"
+                if not reg_write_value(_uhkcu, _uc_path, "Hash", _hash, winreg.REG_SZ):
+                    return False, "写Hash失败"
+                # 复核：写 Hash 这一步若跨过分钟边界，键的 LastWriteTime 已进入新分钟，
+                # 刚写入的 Hash 必然无效——直接删键重来，不能"回了 True 等系统删"。
+                _after_minute = int(time.time() // 60)
+                if _after_minute != _minute:
+                    _last = f"写Hash跨分钟({_minute}->{_after_minute})"
+                    continue
+                _p, _pt = reg_read_value(_uhkcu, _uc_path, "ProgId")
+                _h, _ht = reg_read_value(_uhkcu, _uc_path, "Hash")
+                if _p != progid or not _h:
+                    return False, "回读不符"
+                if str(_h) != str(_hash):
+                    return False, "回读Hash与写入不一致"
+                return True, f"已重建(ProgId={progid}, 同分钟写入Hash)"
+            return False, _last
+        except Exception as e:
+            return False, f"异常({e})"
 
     def recover_extension(self, ext, mismatches):
         """
@@ -825,10 +1838,57 @@ class ProtectionEngine:
         if not bl:
             return 0, len(mismatches), ["基准不存在"]
 
+        # P1-3：baseline 里的 command 值不是可信输入。恢复前先做一次
+        # 全量预检，任何一项不可信就整条拒绝恢复，避免"先写 ext 默认、
+        # 再写 command"时留下半恢复状态。
+        _trusted_pub = (self.baseline.config or {}).get("trusted_publishers", []) or []
+        _unsafe_items = []
+        try:
+            _hkcu_guard = hkcu_interactive_handle()
+        except Exception:
+            _hkcu_guard = HKCU
+        for _k in ("hkcr_command", "hkcu_command", "hklm_command"):
+            _it = bl.get(_k)
+            if isinstance(_it, dict) and _it.get("read_ok", True) and _it.get("value") is not None:
+                _ok, _why = is_trusted_association_command(
+                    _it.get("value"), trusted_publishers=_trusted_pub)
+                if not _ok:
+                    _unsafe_items.append(f"{self.ITEM_LABELS.get(_k, _k)}:{_why}")
+        for _k in ("hkcr_ext", "hkcu_ext", "hklm_ext"):
+            _it = bl.get(_k)
+            if isinstance(_it, dict) and _it.get("read_ok", True) and _it.get("value"):
+                _ok, _why = is_safe_lock_target_value(
+                    _it.get("value"), hkcu_root=_hkcu_guard,
+                    trusted_publishers=_trusted_pub)
+                if not _ok:
+                    _unsafe_items.append(f"{self.ITEM_LABELS.get(_k, _k)}:{_why}")
+        if _unsafe_items:
+            log_event(ext, "恢复", "拒绝", "基准命令未通过安全校验: "
+                      + "; ".join(_unsafe_items)[:500])
+            return 0, max(1, len(_unsafe_items)), [
+                "基准命令未通过安全校验，已拒绝恢复（防止 TI 写任意 exe 关联）"
+            ]
+
+        # 0.8.8：恢复前先保证基准 ProgId 自身是可用的应用注册。
+        # 若基准 ProgId 缺 open 命令（被旧版误删/应用升级后丢失），恢复写回去
+        # 也会被 Windows 判为异常应用并重置——先把它的 open 命令按规则补回。
+        try:
+            _bl_prog = None
+            for _k in ("userchoice_progid", "hkcr_ext", "hkcu_ext", "hklm_ext"):
+                _it = bl.get(_k)
+                if isinstance(_it, dict) and _it.get("value"):
+                    _bl_prog = str(_it["value"])
+                    break
+            if _bl_prog and not _is_windows_appx_progid(_bl_prog) and not _progid_is_usable(_bl_prog):
+                self.ensure_progid_open_command(_bl_prog, f"恢复 {ext} 前的完整性检查")
+        except Exception:
+            pass
+
         success = 0
         fail = 0
         details = []
         userchoice_recovered = False
+        _fe_cleaned = False
         uc_path = f"{USERCHOICE_BASE}\\{ext}\\UserChoice"
 
         # === 按链验收：恢复必须覆盖基准全部保护位置，而非仅 mismatches ===
@@ -871,18 +1931,27 @@ class ProtectionEngine:
                     try:
                         _head = str(_nm[2]).split(" -> ", 1)[0]
                         _rt_s, _pid = _head.split(" ", 1)
-                        _rt = {"HKCR": HKCR, "HKLM": HKLM, "HKCU": HKCU}.get(_rt_s.strip())
+                        _rt = {"HKCR": HKCR, "HKLM": HKLM,
+                               "HKCU": hkcu_interactive_handle()}.get(_rt_s.strip())
                         _pid = _pid.strip()
                         if _rt is not None and _pid:
                             _cmd_path = f"{_pid}\\shell\\open\\command"
-                            try:
-                                winreg.DeleteValue(winreg.OpenKey(_rt, _cmd_path, 0, winreg.KEY_SET_VALUE), "")
-                                details.append(f"新ProgId命令:已删除({_rt_s.strip()} {_pid})")
-                                success += 1
-                            except OSError:
-                                details.append(f"新ProgId命令:删除失败({_pid})")
-                                fail += 1
-                            _parsed = True
+                            # 0.8.8：只删"死链"ProgId 的命令；真实应用的命令属于
+                            # 应用自身，删掉会让 Windows 判它异常并重置默认打开方式。
+                            if not _progid_is_dead(_pid):
+                                details.append(
+                                    f"新ProgId命令:已保留({_rt_s.strip()} {_pid} 非死链)")
+                                _parsed = True
+                            else:
+                                try:
+                                    winreg.DeleteValue(winreg.OpenKey(_rt, _cmd_path, 0, winreg.KEY_SET_VALUE), "")
+                                    details.append(f"新ProgId命令:已删除({_rt_s.strip()} {_pid})")
+                                    success += 1
+                                except OSError:
+                                    details.append(f"新ProgId命令:删除失败({_pid})")
+                                    fail += 1
+                            if _parsed:
+                                continue
                     except Exception:
                         _parsed = False
                 if not _parsed:
@@ -920,24 +1989,55 @@ class ProtectionEngine:
                             fail += 2
                             details.append(f"UserChoice:删除失败({del_method})")
                     else:
-                        # 修复(2026-11-14 P1-4，决定性)：不再写回自算 Hash 的 UserChoice。
-                        # 实测：用本机 6 个 Windows 已采纳的 UserChoice 反算，工具的
-                        # _compute_userchoice_hash_core 在 ±600 秒逐秒扫描下 6/6 全部
-                        # 未命中——写回的 Hash 不被 Windows 接受，Shell 解析时该键被
-                        # 忽略/删除，实际打开方式不变；而工具只比对 ProgId 字符串，
-                        # 于是报告"已自动恢复"（用户："没有恢复，错误！"）。
-                        # 可行且可验证的路径：删除 UserChoice（Windows 无条件接受），
-                        # 回退到本轮同时恢复的类根默认（HKCR/HKCU/HKLM ext = 基准 ProgId）。
-                        del_ok, del_method = force_delete_userchoice(ext)
-                        if del_ok:
-                            success += 2
-                            uc_parts = [f"已删除UserChoice({del_method})",
-                                        "回退类根默认为基准ProgId"]
-                            details.append("UserChoice:" + "/".join(uc_parts))
-                        else:
+                        # 2026-11-15 修订：先尝试用"当前时间戳重算 Hash"真正重建 UserChoice。
+                        # 2026-11-14 P1-4 当时因自算 Hash 六例全不命中而放弃写回、只删键回退，
+                        # 副作用是每次"恢复"都把用户选的默认应用抹成系统默认。
+                        # h0 算法已修正并命中 Mozilla 参考向量，故改为：
+                        #   能重建就重建（ProgId 与 Hash 同一分钟写完）
+                        #   重建失败才回退到"删键 + 类根默认"
+                        if self._uc_manual.get(ext):
+                            # 已确认系统拒绝本机写入的 Hash：重建只会再次删掉键，
+                            # 每轮重试等于反复抹除用户选择。改为如实报失败+提示人工。
                             fail += 2
-                            uc_parts = [f"删除失败({del_method})"]
-                            details.append("UserChoice:" + "/".join(uc_parts))
+                            details.append(
+                                "UserChoice:已降级(系统拒绝接受自算Hash)，"
+                                "需在系统设置中重新选择默认应用")
+                            continue
+                        target_progid = (bl_progid.get("value")
+                                         or (bl.get("hkcr_ext", {}) or {}).get("value")
+                                         or (bl.get("hkcu_ext", {}) or {}).get("value")
+                                         or (bl.get("hklm_ext", {}) or {}).get("value"))
+                        rebuilt, rebuild_detail = self._rebuild_userchoice_with_hash(ext, target_progid)
+                        if rebuilt:
+                            # 修复(2026-11-26 P1)：不再视为终态。登记待存活确认，
+                            # 由 check_extension 跨周期核对键是否被系统删除。
+                            self._uc_pending()[ext] = (target_progid, time.time())
+                            self._uc_manual.pop(ext, None)
+                            success += 2
+                            details.append(f"UserChoice:{rebuild_detail}(待存活确认)")
+                        else:
+                            del_ok, del_method = force_delete_userchoice(ext)
+                            # 修复(2026-11-16)：淡化为"删键+类根默认"不等于恢复成功。
+                            # 删键后用户在"设置→默认应用"里的原选择已永久丢失，
+                            # 只能靠用户在系统里重新选择；原实现记 success 并让
+                            # check_extension 因 hkcr_default==基准而 continue，
+                            # 于是该扩展名从此"看起来一致"、再也不会被重建。
+                            self._uc_pending().pop(ext, None)
+                            self._uc_manual[ext] = target_progid
+                            log_event(ext, "UserChoice", "重建失败已降级",
+                                      f"{rebuild_detail}; 已删除UserChoice({del_method})，"
+                                      f"回退类根默认={target_progid}；用户原默认应用选择已丢失，"
+                                      f"需在系统设置中重新选择")
+                            if del_ok:
+                                fail += 2
+                                details.append(
+                                    f"UserChoice:重建失败({rebuild_detail})/"
+                                    f"已改为删除UserChoice({del_method})/"
+                                    f"用户原选择已丢失，需手动重选")
+                            else:
+                                fail += 2
+                                details.append(
+                                    f"UserChoice:重建失败({rebuild_detail})/删除失败({del_method})")
                 # === FileExts 残留清理 ===
                 # UserChoice 删除/写回后，Windows 双击解析会回退到
                 # FileExts\<ext>\OpenWithList 的 MRU（最近使用记录，如 NOTEPAD.EXE）
@@ -945,6 +2045,11 @@ class ProtectionEngine:
                 # "注册表已恢复一致、深层扫描无异常，但双击仍打开篡改程序"
                 # （10-16 实锤：恢复后 FileExts\.json\OpenWithList 仍有
                 #  NOTEPAD.EXE + OPSTcontroller.exe，双击=记事本）。
+                if _fe_cleaned:
+                    # recover_set 里 userchoice_progid / userchoice_hash 往往同时存在，
+                    # 清理只需执行一次（此前两条 key 各删一遍，重复删键+重复写日志）
+                    continue
+                _fe_cleaned = True
                 try:
                     _fe_base = f"{USERCHOICE_BASE}\\{ext}"
                     _cleaned_fe = []
@@ -1019,6 +2124,19 @@ class ProtectionEngine:
                     fail += 1
                     details.append(f"{self.ITEM_LABELS.get(key, key)}:删除失败")
             else:
+                # P1-3：写 command 前再校验一次（预检与写入之间可能被改；
+                # 也覆盖直接调用 recover_extension 的路径）。
+                if key in ("hkcr_command", "hkcu_command", "hklm_command"):
+                    _cmd_ok, _cmd_why = is_trusted_association_command(
+                        target_val,
+                        trusted_publishers=(self.baseline.config or {}).get(
+                            "trusted_publishers", []) or [])
+                    if not _cmd_ok:
+                        fail += 1
+                        details.append(
+                            f"{self.ITEM_LABELS.get(key, key)}:拒绝写入({_cmd_why})")
+                        log_event(ext, "恢复", "拒绝", f"{key}: {_cmd_why}")
+                        continue
                 write_ok = reg_write_value(root, path, name, target_val, target_type)
                 extra_note = ""
                 if write_ok and str(root_name) == "HKCR" and _priv.hkcu_is_remapped():
@@ -1049,27 +2167,35 @@ class ProtectionEngine:
             cur_progid_after = get_prog_id(ext)
             if (cur_progid_after and bl_progid_for_clean
                     and str(cur_progid_after).lower() != str(bl_progid_for_clean).lower()):
-                # 修复(2026-11-15 I17)：HKCR 是 HKLM/HKCU 的合并视图，对其删除会
-                # 落到不确定的显式 hive（可能改到全局关联）。只处理两个显式 hive；
-                # HKCU 走交互用户句柄，与其它恢复路径保持同一口径。
-                for root_name, reg_path in (
-                    ("HKCU", f"Software\\Classes\\{cur_progid_after}\\shell\\open\\command"),
-                    ("HKLM", f"SOFTWARE\\Classes\\{cur_progid_after}\\shell\\open\\command"),
-                ):
-                    root = _get_root(root_name)
-                    if root is None or root_name == "HKCR":
-                        continue
-                    if root_name == "HKCU":
-                        root = hkcu_interactive_handle()
-                    try:
-                        if reg_delete_value(root, reg_path, ""):
-                            success += 1
-                            details.append(f"残留ProgId命令:已删除({root_name})")
-                        else:
-                            fail += 1
-                            details.append(f"残留ProgId命令:删除失败({root_name})")
-                    except Exception:
-                        pass
+                # 2026-11-28 / 0.8.8：只有判定为"真残留"（不是真实应用、不是 AppX、
+                # 声明的可执行文件在磁盘上根本不存在）才允许删它的 open 命令。
+                # 旧判据"与基准不同即删"会毁掉画图这种完整注册的应用，进而被
+                # Windows 判为异常应用并重置默认打开方式。
+                if not _progid_is_dead(cur_progid_after):
+                    log_event(ext, "残留ProgId命令", "跳过",
+                              f"{cur_progid_after} 不是死链（真实应用或其可执行文件存在），保留其注册表命令")
+                else:
+                    # 修复(2026-11-15 I17)：HKCR 是 HKLM/HKCU 的合并视图，对其删除会
+                    # 落到不确定的显式 hive（可能改到全局关联）。只处理两个显式 hive；
+                    # HKCU 走交互用户句柄，与其它恢复路径保持同一口径。
+                    for root_name, reg_path in (
+                        ("HKCU", f"Software\\Classes\\{cur_progid_after}\\shell\\open\\command"),
+                        ("HKLM", f"SOFTWARE\\Classes\\{cur_progid_after}\\shell\\open\\command"),
+                    ):
+                        root = _get_root(root_name)
+                        if root is None or root_name == "HKCR":
+                            continue
+                        if root_name == "HKCU":
+                            root = hkcu_interactive_handle()
+                        try:
+                            if reg_delete_value(root, reg_path, ""):
+                                success += 1
+                                details.append(f"残留ProgId命令:已删除({root_name})")
+                            else:
+                                fail += 1
+                                details.append(f"残留ProgId命令:删除失败({root_name})")
+                        except Exception:
+                            pass
         except Exception:
             pass
 
@@ -1086,6 +2212,20 @@ class ProtectionEngine:
         # 0) 锁定目标兼容：支持直接程序路径（C:\\Apps\\foo.exe），
         #    转换为 Applications\\foo.exe 并确保其 shell\\open\\command 指向该程序
         raw_target = lock_progid
+        # P1-3：locked_defaults 来自 config（用户可写），在 TI 写回前必须
+        # 校验目标 exe 在受信任目录、或 ProgId 的 open 命令可信。此前只做
+        # 路径形态校验，改 config 就能把任意 exe 注册成机器级关联。
+        try:
+            _safe_target, _target_why = is_safe_lock_target_value(
+                raw_target, hkcu_root=hkcu_interactive_handle(),
+                trusted_publishers=(self.baseline.config or {}).get(
+                    "trusted_publishers", []) or [])
+        except Exception as _e:
+            _safe_target, _target_why = False, f"校验异常({_e})"
+        if not _safe_target:
+            log_event(ext, "锁定恢复", "拒绝",
+                      f"锁定目标未通过安全校验: {raw_target!r}: {_target_why}")
+            return 0, 1, [f"锁定目标未通过安全校验({_target_why})，已拒绝写入"]
         progid_target = _lock_target_to_progid(lock_progid)
         if progid_target != raw_target:
             try:
@@ -1093,7 +2233,9 @@ class ProtectionEngine:
                 with winreg.CreateKeyEx(HKCR, app_cmd, 0, KEY_SET_VALUE_64) as k:
                     winreg.SetValueEx(k, None, 0, winreg.REG_SZ,
                                       f'"{raw_target}" "%1"')
-                with winreg.CreateKeyEx(HKCU, f"Software\\Classes\\{app_cmd}", 0, KEY_SET_VALUE_64) as k:
+                with winreg.CreateKeyEx(hkcu_interactive_handle(),
+                                        f"Software\\Classes\\{app_cmd}",
+                                        0, KEY_SET_VALUE_64) as k:
                     winreg.SetValueEx(k, None, 0, winreg.REG_SZ,
                                       f'"{raw_target}" "%1"')
             except OSError as e:
@@ -1110,7 +2252,8 @@ class ProtectionEngine:
         if str(lock_progid).lower().startswith("appx"):
             try:
                 cur_uc = reg_read_value(
-                    HKCU, f"{USERCHOICE_BASE}\\{ext}\\UserChoice", "ProgId")[0]
+                    hkcu_interactive_handle(),
+                    f"{USERCHOICE_BASE}\\{ext}\\UserChoice", "ProgId")[0]
                 if cur_uc and str(cur_uc).lower() == str(lock_progid).lower():
                     skip_del_uc = True
             except Exception:
@@ -1189,9 +2332,13 @@ class ProtectionEngine:
             details.append(f"OpenWithProgids:写入失败({e})")
         # 4) 同步基准为该扩展名当前态（无UserChoice + HKCR=锁定），验证与监控口径一致
         try:
-            self.baseline.update_extension(ext, reason="锁定同步")
-            details.append("基准:已同步锁定态")
+            if self.baseline.update_extension(ext, reason="锁定同步"):
+                details.append("基准:已同步锁定态")
+            else:
+                fail += 1
+                details.append("基准:同步失败(快照或保存失败，已回滚)")
         except Exception as e:
+            fail += 1
             details.append(f"基准:同步失败({e})")
         return success, fail, details
 
@@ -1318,12 +2465,64 @@ def _progid_open_command(prog):
         return None
 
 
+class _TimedAllowSet(dict):
+    """带过期的"用户已同意"集合（ext -> 到期时间）。
+    dict 语义保留，供原有 `in` / `add` 调用方无感替换。"""
+
+    def __init__(self, ttl=300.0):
+        super().__init__()
+        self.ttl = float(ttl)
+
+    def add(self, ext, snapshot=None):
+        """登记同意。snapshot=同意时各被改键的当前值（{key: current}）。
+        只认同"这批值"：之后被改成别的值不再算已同意（修复 R-01）。"""
+        snap = None
+        if snapshot is not None:
+            snap = {str(k): (None if v is None else str(v)) for k, v in snapshot.items()}
+        self[ext] = (time.time() + self.ttl, snap)
+
+    def __contains__(self, ext):
+        ent = self.get(ext)
+        if ent is None:
+            return False
+        exp = ent[0] if isinstance(ent, tuple) else ent
+        if time.time() > exp:
+            self.pop(ext, None)
+            return False
+        return True
+
+    def covers(self, ext, current):
+        """current 中每个键的当前值都与同意时快照一致才算覆盖。
+        空/无快照的旧条目按扩展名放行（兼容既有调用）。"""
+        if ext not in self:
+            return False
+        ent = self.get(ext)
+        snap = ent[1] if isinstance(ent, tuple) else None
+        if not snap:
+            return True
+        for k, v in (current or {}).items():
+            if snap.get(str(k)) != (None if v is None else str(v)):
+                return False
+        return True
+
+    def purge(self):
+        now = time.time()
+        for ext, ent in list(self.items()):
+            exp = ent[0] if isinstance(ent, tuple) else ent
+            if now > exp:
+                self.pop(ext, None)
+
+
 class MonitorThread(threading.Thread):
     GRACE_PERIOD_SECONDS = 10  # 启动后宽限期：只检测不恢复，给用户备份机会
     # 修复(缺陷#4)：吸收状态最长保留时长。恢复后被系统归一(UWP动态ProgId/Hash重算)
     # 的"已接受不一致"若永久吸收，将形成静默盲区（值停在攻击者写入态也不再检测）。
     # 超过该时长强制转常规处理：走恢复→验证→(仅UserChoice时)Hash降级闭环。
-    ABSORB_MAX_AGE = 180.0  # 秒；约6个常规监控周期
+    # 修复(2026-11-16)：吸收窗从 180s 收到 45s。_absorbed 记录的是"恢复后系统
+    # 归一产生的同签名状态"，原 180s 叠加 30s 自写窗，同一签名最多可静默 210s；
+    # 若恢复其实并未落地（Hash 写回被系统删除），这段静默就等于对篡改失明。
+    # 45s 足够覆盖 UWP 归一/商店重算 Hash 的延迟，又不会长期盲视。
+    ABSORB_MAX_AGE = 45.0  # 秒
 
     def __init__(self, engine, baseline_mgr, popup_callback, log_callback, root=None,
                  process_enforcer=None, grace=True):
@@ -1336,6 +2535,8 @@ class MonitorThread(threading.Thread):
         self.app = popup_callback.__self__ if hasattr(popup_callback, "__self__") else None  # MainWindow 实例引用
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
+        # 运行模式暂停（设置页"暂停保护"）：与临时暂停分开，切回正常时必须能恢复
+        self._mode_pause_event = threading.Event()
         # #4 事件驱动监控：预初始化（通知线程启动失败时主循环退化为纯轮询）
         self._reg_change_evt = threading.Event()
         self._notify_stop = threading.Event()
@@ -1367,6 +2568,11 @@ class MonitorThread(threading.Thread):
         self._last_lock_stats_log = 0
         self._notify_extra_seconds = 0  # 批量篡改触发后弹窗额外时长（秒）
         self.last_cycle_ts = time.time()  # 监控周期心跳：主线程看门狗据此检测监控线程是否卡死/死亡
+        # P2-6：记录“一轮全量检测”的实际耗时，避免把 POLL_INTERVAL=2s
+        # 误读成“任何篡改 2 秒内必被发现”。实际最坏发现延迟≈本轮耗时+等待间隔。
+        self.last_cycle_duration = 0.0
+        self.last_cycle_count = 0
+        self._last_slow_cycle_log = 0.0
         # 程序自身写入吸收：恢复/写回会触发注册表通知→再次被检测为"更改"，
         # 且 UWP 动态 ProgId 会被系统归一成新 ProgId、Hash 必然重算——
         # 若不做吸收，同一篡改会在恢复后反复弹窗（"我就改了一次，弹这么多"）。
@@ -1378,12 +2584,18 @@ class MonitorThread(threading.Thread):
         # ext -> "confirmed"(本地+用户视角均确认) / "degraded"(用户视角未生效已降级)
         #        / "unknown"(AppX盲区/无法判定，未获用户视角确认)
         self._uc_confirm_state = {}
+        # 修复(2026-11-16)：UserChoice 重建失败、退化为"删键+类根默认"时登记于此。
+        # 该退化会永久丢掉用户在"设置→默认应用"里的原选择，绝不能记成恢复成功；
+        # 登记后 check_extension 仍如实报差异，恢复侧只提示"需手动重选"不再反复重建。
         # 修复(2026-11-14 P0-3)：同一份差异的重复处理抑制。
         # 恢复失败/被 Windows 拒绝时差异不会消失，原实现每轮都会重新恢复+锁定，
         # 形成"工具自己疯狂操作"的观感；这里对"内容完全相同的差异"在窗口期内
         # 只处理一次，窗口后允许一次重试（不会永久失去保护）。
         self._handle_sig = {}  # ext -> (签名, 时间)
         self.HANDLE_DEDUP_SECONDS = 45.0
+        # 最近一次解锁的底层错误明细：release_extension_locks 原先把
+        # unlock_all_protected_keys 的 details 丢掉，日志只剩“失败重试：”空原因。
+        self._last_unlock_details = {}
 
     def mark_self_write(self, ext, seconds=30):
         """标记程序自身刚写入过该扩展名：写入会触发注册表通知，且系统可能随后
@@ -1423,6 +2635,9 @@ class MonitorThread(threading.Thread):
         self.log_callback("警告：HKCU映射失效，正在重新映射...", "warn")
         if remap_hkcu_to_interactive_user():
             self.log_callback("HKCU重新映射成功", "success")
+            # 修复(2026-11-16)：重映射后必须重启注册表通知线程，否则两条 HKCU
+            # 监视仍挂在 SYSTEM 配置单元上，用户级篡改只能等 2 秒兜底轮询。
+            self._restart_reg_notify()
         else:
             self.log_callback("HKCU重新映射失败，保护可能失效", "error")
 
@@ -1453,15 +2668,24 @@ class MonitorThread(threading.Thread):
             self._notify_stop = threading.Event()
             self._reg_change_evt = threading.Event()
             self._notify_threads = []
+            # 修复(2026-11-16)：两个 HKCU 子树此前用 star-import 的 HKCU 常量，
+            # TI/SYSTEM 下它指向 SYSTEM 配置单元（.DEFAULT），用户级的
+            # Software\\Classes 与 FileExts 变更根本不会通知到主循环——
+            # 事件驱动监控只剩 HKLM 一条腿。改为启动时解析交互用户句柄。
+            _notify_hkcu = hkcu_interactive_handle()
             roots = [
-                (HKCU, "Software\\Classes"),
-                (HKCU, "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts"),
+                (_notify_hkcu, "Software\\Classes"),
+                (_notify_hkcu,
+                 "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts"),
                 (HKLM, "SOFTWARE\\Classes"),
             ]
+            _stop_evt = self._notify_stop
+            _wake_evt = self._reg_change_evt
             for _root, _sub in roots:
                 try:
                     _t = threading.Thread(target=self._reg_notify_worker,
-                                          args=(_root, _sub), daemon=True)
+                                          args=(_root, _sub, _stop_evt, _wake_evt),
+                                          daemon=True)
                     _t.start()
                     self._notify_threads.append(_t)
                 except Exception:
@@ -1469,31 +2693,79 @@ class MonitorThread(threading.Thread):
         except Exception:
             pass
 
-    def _reg_notify_worker(self, root, sub):
-        """单个子树的阻塞式注册表通知循环：键变化 → 设置唤醒事件"""
-        while not self._notify_stop.is_set():
-            try:
-                hkey = winreg.CreateKeyEx(root, sub, 0, winreg.KEY_READ | KEY_NOTIFY)
-            except Exception:
-                # 子树不可打开（无此键/权限不足）：等待后重试，不崩溃
-                self._notify_stop.wait(3)
-                continue
-            try:
-                # 同步阻塞直到子树变化（同步模式比异步事件句柄可靠）
-                ret = _RegNotifyChangeKeyValue(int(hkey), True, REG_NOTIFY_FILTER, None, False)
-                if ret != 0:
-                    self._notify_stop.wait(0.5)
-                    continue
-            finally:
+    def _reg_notify_worker(self, root, sub, stop_evt, wake_evt):
+        """单个子树的注册表通知循环：键变化 → 设置唤醒事件。
+
+        修复(2026-11-16)：
+          1) 停止/唤醒事件改为按线程传入，重映射后重启通知线程时旧线程能被
+             可靠唤醒退出（此前读 self._notify_stop 动态属性，重启后旧线程会
+             永远看着新事件不退出，残留一条对旧蜂巢的监视）。
+          2) 打开方式由 CreateKeyEx 改为 OpenKey：监视一个不存在的子树不应
+             反过来在注册表里创建它（CreateKeyEx 会建键，等于产生副作用）。
+          3) 改为**异步通知 + 事件等待**：同步模式（fAsynchronous=False）的
+             RegNotifyChangeKeyValue 会一直阻塞到该子树真的发生变化，
+             stop_evt.set() 根本唤不醒它——stop() 与重映射重启时旧线程
+             永远残留（每重启一次就漏一条线程和一次对旧蜂巢的监视）。
+             现在用 CreateEvent + WaitForSingleObject(1s) 分片等待，
+             停止信号最迟 1 秒生效。"""
+        h_event = _CreateEventW(None, False, False, None)
+        if not h_event:
+            return
+        try:
+            while not stop_evt.is_set():
                 try:
-                    winreg.CloseKey(hkey)
+                    hkey = winreg.OpenKey(root, sub, 0,
+                                          winreg.KEY_READ | KEY_NOTIFY)
                 except Exception:
-                    pass
-            if self._notify_stop.is_set():
-                break
-            # 通知到变化：唤醒主循环；稍等防忙循环（变化密集时主循环自行节流）
+                    # 子树不可打开（无此键/权限不足）：等待后重试，不崩溃
+                    stop_evt.wait(3)
+                    continue
+                try:
+                    _ResetEvent(h_event)
+                    ret = _RegNotifyChangeKeyValue(int(hkey), True, REG_NOTIFY_FILTER,
+                                                   h_event, True)
+                    if ret != 0:
+                        stop_evt.wait(0.5)
+                        continue
+                    while not stop_evt.is_set():
+                        if _WaitForSingleObject(h_event, 1000) == 0:
+                            break
+                    if stop_evt.is_set():
+                        break
+                    # 通知到变化：唤醒主循环；稍等防忙循环（变化密集时主循环自行节流）
+                    wake_evt.set()
+                    stop_evt.wait(0.1)
+                finally:
+                    try:
+                        winreg.CloseKey(hkey)
+                    except Exception:
+                        pass
+        finally:
+            try:
+                _CloseHandle(h_event)
+            except Exception:
+                pass
+
+    def _restart_reg_notify(self):
+        """HKCU 重映射后重启通知线程：旧线程监视的是 SYSTEM 配置单元，必须换成
+        交互用户蜂巢才能收到用户级关联变更。旧线程靠各自的 stop 事件退出。"""
+        _old_stop = getattr(self, "_notify_stop", None)
+        _old_threads = list(getattr(self, "_notify_threads", []) or [])
+        try:
+            if _old_stop is not None:
+                _old_stop.set()
             self._reg_change_evt.set()
-            self._notify_stop.wait(0.1)
+        except Exception:
+            pass
+        for _t in _old_threads:
+            try:
+                _t.join(timeout=0.5)
+            except Exception:
+                pass
+        try:
+            self._start_reg_notify()
+        except Exception:
+            pass
 
     def run(self):
         logger.info("监控线程启动")
@@ -1517,6 +2789,32 @@ class MonitorThread(threading.Thread):
             self._scan_and_unlock_stale_locks()
         except Exception:
             pass
+        # 2026-11-28：先修复被旧版"残留 ProgId 清理"误删的系统应用 open 命令
+        # （本机 PBrush 的 open 命令就没了，导致选"画图"被 Windows 判异常并重置）。
+        try:
+            _apps = self.engine.repair_app_registration()
+            if _apps:
+                self.log_callback(
+                    f"注册完整性审计：按规则补回 {len(_apps)} 个应用的 open 命令"
+                    f"（{', '.join(_apps)}）", "warn")
+        except Exception as e:
+            logger.error(f"应用注册修复异常: {e}")
+        # 2026-11-28：0.8.10 的字体自愈没有同步基准，升级后会把 .ttf/.ttc 再报一次；
+        # 只按可确认签名同步这两项，避免"修完又弹"。
+        try:
+            _font_fixed = self.engine.repair_legacy_font_heal()
+            if _font_fixed:
+                self.log_callback(f"基准修复：已同步 {_font_fixed} 个字体关联（历史自愈遗留）", "warn")
+        except Exception as e:
+            logger.error(f"字体基准修复异常: {e}")
+        # 2026-11-28：监控开始前修复"空壳 ProgId"基准（如 PBrush 无 open command），
+        # 否则运行期任何改动都会被旧逻辑静默采纳，用户永远收不到弹窗。
+        try:
+            _fixed = self.engine.repair_dead_baseline()
+            if _fixed:
+                self.log_callback(f"启动检查：已修复 {_fixed} 个失效基准项（空壳 ProgId）", "warn")
+        except Exception as e:
+            logger.error(f"基准修复异常: {e}")
         # #4 事件驱动监控：启动注册表通知线程（失败自动退化为纯轮询）
         try:
             self._start_reg_notify()
@@ -1524,12 +2822,13 @@ class MonitorThread(threading.Thread):
             pass
         while not self._stop_event.is_set():
             self.last_cycle_ts = time.time()  # 心跳：每轮周期更新
-            # 修复(2026-11-15 L12)：allowed_this_cycle 的语义是"本周期用户已同意"。
-            # 原实现只靠 UI 的 after(10000) 清除，10 秒（跨多个轮询周期）内发生
-            # 的真实新篡改会被当作"已允许"直接跳过询问与恢复。现改为每轮扫描
-            # 开始即清空，同意只对发起它的那一轮生效。
+            # 修复(2026-11-16)：不再每轮清空同意集合（那让同意只活 2 秒），
+            # 改为按 TTL(300s) 过期清理。
             try:
-                self.allowed_this_cycle.clear()
+                # 修复(2026-11-17 P3)：同意集合挂在 ProtectionEngine 上
+                # （self.engine），MonitorThread 没有该属性，原写法 AttributeError
+                # 被 except 吞掉，过期同意条目永不物理清理。
+                self.engine.allowed_this_cycle.purge()
             except Exception:
                 pass
             mode = self.baseline.config.get("operation_mode", "normal")
@@ -1538,15 +2837,31 @@ class MonitorThread(threading.Thread):
                 mode = "silent"
                 self.baseline.config["operation_mode"] = mode
             if mode == "paused":
-                self._pause_event.set()
-            elif mode in ("quiet", "game", "demo", "silent"):
-                self._pause_event.clear()
-            if self._pause_event.is_set():
+                # 2026-11-28（审查 S2）：运行模式暂停用独立事件，避免和"备份期间
+                # 临时暂停"（monitor.pause()）共用一个事件——切回 normal 时清掉
+                # 本事件即可恢复扫描，不会误清临时暂停。
+                self._mode_pause_event.set()
+            else:
+                self._mode_pause_event.clear()
+                # 审查 P2-01：不能在这里清 _pause_event——它是"备份期间临时暂停"
+                # 专用，静默模式每轮把它清掉会让备份时监控继续扫描。
+            if self._pause_event.is_set() or self._mode_pause_event.is_set():
                 time.sleep(1)
                 continue
 
             try:
+                _cycle_started = time.time()
                 self._monitor_cycle()
+                self.last_cycle_duration = time.time() - _cycle_started
+                # P2-6：轮询间隔不是发现延迟。全量一轮超过 3 个轮询间隔时
+                # 明确记录实际耗时，供用户/审查判断是否需要分区或降低规模。
+                if (self.last_cycle_duration > max(5.0, POLL_INTERVAL * 3)
+                        and time.time() - self._last_slow_cycle_log > 60):
+                    self._last_slow_cycle_log = time.time()
+                    log_event("SYSTEM", "监控周期", "偏慢",
+                              f"本轮 {self.last_cycle_count} 项耗时 "
+                              f"{self.last_cycle_duration:.1f}s；发现延迟≈本轮耗时+"
+                              f"{POLL_INTERVAL}s 轮询，不等于 {POLL_INTERVAL}s")
             except Exception as e:
                 logger.error(f"监控周期异常: {e}", exc_info=True)
 
@@ -1603,30 +2918,95 @@ class MonitorThread(threading.Thread):
         logger.info("监控主循环退出")
 
     def _scan_and_unlock_stale_locks(self):
-        """修复(F7/#11)：启动时扫描残留 ACL 锁并解锁。
-        对基准全部扩展名的保护位置（UserChoice + command）执行解锁；
-        仅在实际解除到锁时记日志（解锁在无特权环境下会失败，属预期，不刷屏）。"""
+        r"""启动时只清理"本程序确实留下过的锁"（0.8.10，审查 P0-01）。
+
+        旧实现对基准内所有扩展名无条件 unlock_all_protected_keys，等于每次启动都把
+        `.exe/.dll/.lnk` 等系统关联键的 DACL 重写成 BU/BA 完全控制——保护器反而
+        在扩大系统写权限。现改为：
+          1) 只处理 config["lock_journal"]（本程序加锁时记录）与 persistent_tracker 的清单；
+          2) 系统/可执行类扩展名一律跳过；
+          3) locked_defaults 与全局锁记录的扩展名反向重新上锁，其余清单项解锁；
+          4) 清单为空就完全不动注册表。
+        """
         try:
-            exts = list(self.engine.baseline.baseline.keys())
+            bl_map = {str(k).lower(): k for k in self.engine.baseline.baseline.keys()}
         except Exception:
-            exts = []
-        if not exts:
+            bl_map = {}
+        if not bl_map:
+            return
+        try:
+            cfg = self.engine.baseline.config or {}
+            _locked = cfg.get("locked_defaults", {}) or {}
+            _locked = {str(k).lower(): v for k, v in _locked.items()}
+            _global = cfg.get("global_lock_exts", []) or []
+            _journal = cfg.get("lock_journal", {}) or {}
+        except Exception:
+            _locked, _global, _journal = {}, [], {}
+        keep_locked = {str(e).lower() for e in list(_locked.keys()) + list(_global)}
+        candidates = set(str(e).lower() for e in _journal.keys())
+        try:
+            candidates |= set(str(e).lower() for e in self.persistent_tracker.get_locked_exts())
+        except Exception:
+            pass
+        skipped = sorted(e for e in candidates if e in LOCK_UNLOCKABLE_EXTS)
+        if skipped:
+            log_event("SYSTEM", "启动残留锁", "跳过系统扩展",
+                      f"不触碰系统/可执行类扩展: {', '.join(skipped[:8])}")
+        candidates = {e for e in candidates if e not in LOCK_UNLOCKABLE_EXTS}
+        if not candidates:
             return
         ok_total = 0
         fail_total = 0
-        for ext in exts:
-            try:
-                bl = self.engine.baseline.baseline.get(ext, {})
-                prog_id = _get_prog_id_from_baseline(bl)
-                ok_cnt, total, _dets = unlock_all_protected_keys(ext, prog_id)
-                ok_total += ok_cnt
-                fail_total += total
-            except Exception:
-                pass
+        relock_ok = 0
+        relock_total = 0
+        relock_ext_ok = 0
+        relock_ext_total = 0
+        # 0.8.15：同批被释放的扩展名互相引用不算数，否则共享 ProgId 谁都解不掉；
+        # 仍被 keep_locked 引用的 ProgId 则必须保留（R-02）。
+        releasing = {e for e in candidates if e not in keep_locked}
+        self.engine.begin_journal_batch()
+        try:
+            for _key in sorted(candidates):
+                ext = bl_map.get(_key, _key)
+                try:
+                    bl = self.engine.baseline.baseline.get(ext, {})
+                    prog_id = _get_prog_id_from_baseline(bl) if isinstance(bl, dict) else None
+                    if _key in keep_locked:
+                        # 0.8.15：锁定目标优先用 locked_defaults 里记录的那个应用，
+                        # 而不是 baseline 当前值——用户锁的是 A、基准已变 B 时，
+                        # 按 baseline 重锁会把 B 锁上，A 反而没保护。
+                        _target_pid = _locked.get(_key) or prog_id
+                        _ok, _total, _dets = lock_all_protected_keys(ext, _target_pid)
+                        relock_ok += _ok
+                        relock_total += _total
+                        relock_ext_total += 1
+                        if _ok > 0:
+                            relock_ext_ok += 1
+                        self.engine.flush_journal_batch()
+                        continue
+                    # 修复(0.8.15/R-01)：release_extension_locks 会先按清单里记录的
+                    # 旧 ProgId 解锁，再补当前 baseline 的 ProgId，旧 ACL 不再失联。
+                    ok_cnt, total, _skip = self.engine.release_extension_locks(
+                        ext, prog_id, force=False, ignore_exts=(releasing - {_key}))
+                    ok_total += ok_cnt
+                    fail_total += total
+                except Exception:
+                    pass
+        finally:
+            self.engine.end_journal_batch()
         if ok_total > 0:
             log_event("SYSTEM", "启动残留锁", "解锁",
-                      f"{ok_total}/{fail_total} 位置已解除（上次运行残留的ACL锁）")
-            self.log_callback(f"启动检查：已解除上次运行残留的 {ok_total} 个注册表ACL锁位置", "info")
+                      f"{ok_total}/{fail_total} 位置已解除（清单内、上次运行残留的ACL锁）")
+            self.log_callback(f"启动检查：已解除清单内 {ok_total} 个注册表ACL锁位置", "info")
+        if relock_ext_total > 0:
+            # 修复(0.8.15/R-08)：扩展名数与位置数分开报，避免"2100 个位置"
+            # 被读成"2100 个扩展名"。
+            log_event("SYSTEM", "启动锁定", "重新上锁",
+                      f"扩展名 {relock_ext_ok}/{relock_ext_total}、"
+                      f"位置 {relock_ok}/{relock_total}（用户锁定项/全局锁）")
+            self.log_callback(
+                f"启动检查：按用户锁定配置重新上锁 {relock_ext_ok}/{relock_ext_total} 个扩展名"
+                f"（{relock_ok}/{relock_total} 个位置）", "info")
 
     def _auto_unlock_check(self):
         """检查并自动解锁到期的锁定键"""
@@ -1636,16 +3016,35 @@ class MonitorThread(threading.Thread):
             self.log_callback(f"[自动解锁] {len(to_unlock)} 个扩展名锁定到期，正在解锁...", "info")
             log_event("SYSTEM", "自动解锁", "开始", f"{len(to_unlock)}个: {', '.join(to_unlock[:5])}")
         for ext in to_unlock:
-            bl = self.engine.baseline.baseline.get(ext, {})
-            prog_id = _get_prog_id_from_baseline(bl)
-            ok_cnt, total, dets = unlock_all_protected_keys(ext, prog_id)
-            if ok_cnt == 0:
-                # 修复(B2)：解锁失败不得丢失重试状态——重新入队 30 秒后重试，
-                # 避免残留 ACL 锁（用户永久无法改默认应用）
-                self.persistent_tracker.retry_lock(ext, 30)
-                log_event(ext, "全位置解锁", "失败重试", f"{dets[:120]}（30秒后重试）")
-                self.log_callback(f"  {ext} 解锁失败，30秒后重试: {dets[:80]}", "warn")
+            # 修复(0.8.15/R-01/R-02)：按清单记录的 ProgId 解锁，共享 ProgId 保留。
+            ok_cnt, total, _skip = self.engine.release_extension_locks(ext)
+            dets = "; ".join(_skip) if _skip else ""
+            if not dets:
+                dets = str(getattr(self.engine, "_last_unlock_details", {}).get(ext, "") or "")
+            if ok_cnt == 0 and _skip:
+                # 共享 ProgId：ACL 仍被其它锁定项需要，按引用计数保留；不是失败，也不再重试
+                log_event(ext, "全位置解锁", "保留共享锁", dets[:120])
+                self.log_callback(f"  {ext} 的锁仍被其它锁定项共用，已保留", "info")
                 continue
+            if ok_cnt == 0:
+                # 修复(2026-12-06)：同一扩展名连续失败达到上限后停止重试，
+                # 并把底层 ACL 错误原因写清楚，避免无限刷“30秒后重试：”。
+                _will_retry = self.persistent_tracker.retry_lock(ext, 30)
+                _why = dets[:160] if dets else "底层 ACL 解锁未返回错误详情"
+                if not _will_retry:
+                    log_event(ext, "全位置解锁", "停止重试",
+                              f"连续失败达到上限；{_why}")
+                    self.log_callback(
+                        f"  {ext} 解锁连续失败，已停止重试：{_why}", "error")
+                    continue
+                log_event(ext, "全位置解锁", "失败重试",
+                          f"{_why}（30秒后重试）")
+                self.log_callback(f"  {ext} 解锁失败，30秒后重试：{_why}", "warn")
+                continue
+            try:
+                self.persistent_tracker.clear_unlock_fail(ext)
+            except Exception:
+                pass
             status = f"{ok_cnt}/{total}位置" if ok_cnt > 0 else f"失败({dets})"
             self.log_callback(f"  {ext} 全位置解锁{status}，进入10秒高频观察期", "info")
             log_event(ext, "全位置解锁", "自动", status)
@@ -1666,14 +3065,37 @@ class MonitorThread(threading.Thread):
                 log_event("SYSTEM", "锁定巡检", "继续", f"剩余{remaining}个锁定中")
 
     def _unlock_all(self):
-        """退出时解锁所有锁定的键（全部7个位置）"""
-        for ext in self.persistent_tracker.get_locked_exts():
-            try:
-                bl = self.engine.baseline.baseline.get(ext, {})
-                prog_id = _get_prog_id_from_baseline(bl)
-                unlock_all_protected_keys(ext, prog_id)
-            except Exception:
-                pass
+        r"""退出时解锁所有"本程序确实加过锁"的键（0.8.10，审查 P1-01）。
+
+        旧实现只遍历 persistent_tracker，全局锁与聚合同意设置的 ACL 不在其中，
+        所以日志说"已解除全部"其实没解干净。现按加锁清单 + tracker + 全局锁记录
+        合并处理，并跳过系统/可执行类扩展名。返回实际解锁位置数。
+        """
+        cfg = {}
+        try:
+            cfg = self.engine.baseline.config or {}
+        except Exception:
+            pass
+        exts = set()
+        try:
+            exts |= {str(e).lower() for e in self.persistent_tracker.get_locked_exts()}
+        except Exception:
+            pass
+        try:
+            exts |= {str(e).lower() for e in (cfg.get("lock_journal", {}) or {}).keys()}
+            exts |= {str(e).lower() for e in (cfg.get("global_lock_exts", []) or [])}
+            exts |= {str(e).lower() for e in (cfg.get("locked_defaults", {}) or {}).keys()}
+        except Exception:
+            pass
+        try:
+            bl_map = {str(k).lower(): k for k in self.engine.baseline.baseline.keys()}
+        except Exception:
+            bl_map = {}
+        # 修复(0.8.15/R-01)：退出时按清单里记录的 ProgId 解锁（含旧格式/旧 ProgId），
+        # 不再只认 baseline 当前值；批量期间清单只落盘一次。
+        targets = [bl_map.get(_key, _key) for _key in sorted(exts)
+                   if _key not in LOCK_UNLOCKABLE_EXTS]
+        return self.engine.release_batch_locks(targets, force=True)
 
     def _hunt_blacklisted(self):
         """定期猎杀黑名单进程：找到正在运行的黑名单进程，强终止后拉出黑名单"""
@@ -1718,6 +3140,7 @@ class MonitorThread(threading.Thread):
             self.log_callback(f"启动宽限期{remaining}秒：仅检测不恢复，如需以当前状态为基准请点击\"备份当前\"")
 
         exts = self.baseline.get_protected_extensions()
+        self.last_cycle_count = len(exts)
         locked_count = 0
         checked_count = 0
         for ext in exts:
@@ -1734,7 +3157,15 @@ class MonitorThread(threading.Thread):
             if is_locked:
                 locked_count += 1
             checked_count += 1
-            mismatches = self.engine.check_extension(ext)
+            # 修复：单个扩展名的检测/处置抛异常时，此前会冒到 _run_inner 让整轮
+            # 扫描中断——排在该扩展名之后的几百个扩展名当轮全部漏检；若这个异常
+            # 是确定性复现的（某个键值类型异常、句柄失效），后面的扩展名等于
+            # 永久不再被检测。改为按扩展名隔离并留痕。
+            try:
+                mismatches = self.engine.check_extension(ext)
+            except Exception as _ce:
+                log_event(ext, "检测", "异常", f"检测抛出异常，本轮跳过: {_ce}")
+                continue
             if mismatches:
                 # 程序自身写入吸收：恢复/写回后系统归一 UWP 动态 ProgId、重算 Hash，
                 # 检测结果与基准仍不一致。只要"不一致签名"未再变化，即视为程序写入
@@ -1781,7 +3212,11 @@ class MonitorThread(threading.Thread):
                         self.log_callback(f"[宽限期] {ext} 检测到不一致: {'; '.join(detail_parts)}{tamperer}（未恢复）")
                 elif is_locked:
                     # 锁定中检测到更改：说明锁定不完全生效，静默恢复
-                    s, f, dets, verified = self._recover_with_verify(ext, mismatches, max_retries=3)
+                    try:
+                        s, f, dets, verified = self._recover_with_verify(ext, mismatches, max_retries=3)
+                    except Exception as _re:
+                        log_event(ext, "恢复", "异常", f"锁定中恢复抛出异常，本轮跳过: {_re}")
+                        continue
                     if verified:
                         log_event(ext, "恢复", "成功", "锁定中静默恢复(已验证)" + self._uc_verdict_suffix(ext))
                     else:
@@ -1795,7 +3230,27 @@ class MonitorThread(threading.Thread):
                     # 不静默恢复），避免用户在点"单次同意"前被误判持续篡改并锁定
                     pass
                 else:
-                    self._handle_change(ext, mismatches)
+                    try:
+                        self._handle_change(ext, mismatches)
+                    except Exception as _he:
+                        log_event(ext, "处置", "异常", f"处置抛出异常，本轮跳过: {_he}")
+
+            else:
+                # 修复(2026-11-16)：本扩展名已回到基准态，清掉上次差异签名。
+                # 原实现只在"值没变"时跳过累计，签名永不清理——攻击者改到 X、
+                # 恢复后再改回同一个 X，签名与上次完全相同，record_change 直接
+                # 提前返回，单扩展名/批量持续篡改判定永远不触发（等于对"复现式"
+                # 篡改失明）。
+                try:
+                    self.persistent_tracker.reset_ext_signature(ext)
+                except Exception:
+                    pass
+                # 回到基准态后，"程序自写吸收"记录也应失效：否则攻击者稍后写入
+                # 与吸收记录完全相同的签名时，会命中 _absorbed 被静默放过。
+                try:
+                    self._absorbed.pop(ext, None)
+                except Exception:
+                    pass
 
         # 每10秒输出一次锁定状态统计
         if locked_count > 0 and time.time() - self._last_lock_stats_log >= 10:
@@ -1899,6 +3354,14 @@ class MonitorThread(threading.Thread):
                 _exp_progid = ((_exp_bl.get("userchoice_progid", {}) or {}).get("value")
                                or (_exp_bl.get("hkcr_ext", {}) or {}).get("value"))
                 _shell_exe = shell_resolved_progid(ext)
+                # 审查 S3：TI/SYSTEM 进程的 AssocQueryStringW 解析的是 SYSTEM 的
+                # 用户配置，对交互用户的 per-user 应用必然"解析不到/解析错"，
+                # 会误判"未采纳"并删除用户有效的 UserChoice。TI 下跳过本步，
+                # 交给下方 interactive_verify_ext（交互用户子进程）终验。
+                if _priv.hkcu_is_remapped():
+                    _shell_exe = None
+                    log_event(ext, "恢复", "Shell校验",
+                              "跳过：TI 视角不能代表交互用户，改用交互用户子进程核验")
                 if _shell_exe and _exp_progid:
                     # 期望 ProgId → 实际 exe 路径；解析失败（如 AppX ProgId 无
                     # shell\open\command）则无法判定，不降级（避免误删有效关联）
@@ -1921,9 +3384,18 @@ class MonitorThread(threading.Thread):
                     else:
                         log_event(ext, "恢复", "Shell校验",
                                   f"无法判定(期望ProgId={_exp_progid}无exe路径)，仅记录不降级")
+                        if any(k in ("userchoice_progid", "userchoice_hash")
+                               for k, _, _, _ in mismatches):
+                            # 修复(2026-11-26 P3)：无法判定 ≠ 已验证。含 UserChoice
+                            # 差异时必须降级为 unknown，否则调用方仍会输出
+                            # "恢复成功(已验证)"，把未确认当成已确认。
+                            self._uc_confirm_state[ext] = "unknown"
                 else:
                     log_event(ext, "恢复", "Shell校验",
                               f"无法判定(实际={_shell_exe} 期望={_exp_progid})，仅记录不降级")
+                    if any(k in ("userchoice_progid", "userchoice_hash")
+                           for k, _, _, _ in mismatches):
+                        self._uc_confirm_state[ext] = "unknown"
             except Exception as _e:
                 log_event(ext, "恢复", "Shell校验", f"校验异常(不阻断): {_e}")
 
@@ -1959,7 +3431,8 @@ class MonitorThread(threading.Thread):
                         _vverdict = "通过(已删UserChoice,类根默认=基准)"
                     else:
                         _vverdict = "未通过"
-                elif _vexp is not None and _vuc_ok and _vuc_v == _vexp:
+                elif (_vexp is not None and _vuc_ok
+                      and str(_vuc_v).lower() == str(_vexp).lower()):
                     _vverdict = "通过"
                 elif _vexp is not None and _vuc_ok:
                     _vverdict = "未通过"
@@ -2048,6 +3521,14 @@ class MonitorThread(threading.Thread):
             return "（用户视角未生效，已转降级）"
         return ""
 
+    def _strict_strike(self, ext, progid):
+        """已废弃：严格模式不得在检测阶段自动终止进程。
+
+        0.8.18-fix2：进程终止只能由 UI 在用户明确点击「取消/全部拒绝」后
+        调用 ProcessEnforcer；这里保留空实现，防止旧路径或外部调用绕过确认。
+        """
+        return []
+
     def _handle_change(self, ext, mismatches):
         """处理检测到的更改：持续篡改判定 → 冷却判断 → 恢复+验证 → 锁定/进程打击 → 通知"""
         # 跳过纯invalid_association（无效关联/缺失项，仅报告，不自动恢复/锁定）
@@ -2070,8 +3551,9 @@ class MonitorThread(threading.Thread):
                 log_event(ext, "恢复", "失败", f"锁定恢复未通过: {';'.join(dets) if dets else '未知'}")
                 self.log_callback(f"{ext} 锁定强制恢复未通过: {'; '.join(dets) if dets else '未知'}", "warn")
             return
-        # 检查是否本周期已同意
-        if ext in self.engine.allowed_this_cycle:
+        # 检查本周期是否同意过"这批值"：改成别的值不算已同意（修复 R-01）
+        _cur_vals = {m[0]: m[2] for m in mismatches}
+        if self.engine.allowed_this_cycle.covers(ext, _cur_vals):
             return
 
         # 修复(2026-11-14 P0-3)：同一份差异（key+基准值+当前值完全一致）在
@@ -2116,7 +3598,11 @@ class MonitorThread(threading.Thread):
                 self._maybe_degrade_only_uc(ext, mismatches)
                 log_event(ext, "恢复", "失败", "持续模式恢复验证未通过")
                 enforce_progid = None if (cur_progid and cur_progid.startswith("__")) else cur_progid
-                results = self.process_enforcer.enforce(enforce_progid, action="freeze")
+                _persist_level = str(self.baseline.config.get("process_strike_level", "gentle"))
+                # 严格模式也不在这里自动终止：持续篡改没有用户确认入口，
+                # 只降权/冻结，避免误杀正常应用的后台注册进程。
+                _persist_action = "freeze" if _persist_level != "strict" else "untrusted"
+                results = self.process_enforcer.enforce(enforce_progid, action=_persist_action)
                 for name, action, ok_action, reason in results:
                     self.log_callback(f"  升级打击: {name} {action}({'成功' if ok_action else '失败'})", "warn")
             return  # 持续模式不弹窗
@@ -2141,73 +3627,82 @@ class MonitorThread(threading.Thread):
                     self.log_callback(f"{ext} 静默恢复未通过: {'; '.join(dets) if dets else '未知'}", "warn")
                 return
             batch_exts = self.persistent_tracker.get_batch_exts(cur_progid)
-            # 检查用户是否同意过其中任意一个扩展名
-            any_allowed = any(e in self.engine.allowed_this_cycle for e in batch_exts)
-            if any_allowed:
-                self.log_callback(f"批量篡改: {cur_progid} 篡改{len(batch_exts)}个扩展名，但用户已同意其中之一，跳过强制锁定", "info")
-                log_event("ALL", "批量篡改", "跳过", f"用户已同意, 分组={cur_progid}")
-                # 用户已同意，对所有相关扩展名标记为已同意，跳过本次处理；
-                # 同时登记分组为"已处理"，剩余扩展名静默跳过
-                for e in batch_exts:
-                    self.engine.allowed_this_cycle.add(e)
-                self.persistent_tracker._batch_progids.add(cur_progid)
-                return
-            else:
-                self._persistent_mode = True
-                level = self.persistent_tracker.get_lock_level(ext)
-                # 虚拟分组ID转友好名称
-                batch_label = cur_progid
-                if cur_progid == "__open_command_deleted__":
-                    batch_label = "打开命令被批量删除"
-                elif cur_progid == "__ext_progid_deleted__":
-                    batch_label = "扩展名关联被批量删除"
-                elif cur_progid.startswith("__"):
-                    batch_label = "批量篡改(无ProgId)"
-                tamperer = ""
-                name = None
-                if not cur_progid.startswith("__"):
-                    name, _ = identify_tamperer(cur_progid)
-                    if name:
-                        tamperer = f" [{name}]"
-                self.log_callback(f"⚠ 检测到批量篡改：{tamperer}一次修改了 {len(batch_exts)} 个扩展名的打开方式（第{level}级防护），已升级防护", "warn")
-                log_event("ALL", "批量篡改", "检测到", f"分组={cur_progid}, 扩展名数={len(batch_exts)}, BH{level}" + (f" 篡改者={name}" if name else ""))
-                # 进程打击：虚拟分组ID不用于匹配进程，只打击黑名单
-                enforce_progid = None if cur_progid.startswith("__") else cur_progid
-                results = self.process_enforcer.enforce(enforce_progid, action="untrusted")
-                for name, action, ok, reason in results:
+            # 修复 R-01：不再"任一扩展名同意 → 整批免检"。当前扩展名已在上方
+            # 按"同值同意"放过；其余扩展名必须各自检测，不能被批量连带跳过。
+            self._persistent_mode = True
+            level = self.persistent_tracker.get_lock_level(ext)
+            # 虚拟分组ID转友好名称
+            batch_label = cur_progid
+            if cur_progid == "__open_command_deleted__":
+                batch_label = "打开命令被批量删除"
+            elif cur_progid == "__ext_progid_deleted__":
+                batch_label = "扩展名关联被批量删除"
+            elif cur_progid.startswith("__"):
+                batch_label = "批量篡改(无ProgId)"
+            tamperer = ""
+            name = None
+            if not cur_progid.startswith("__"):
+                name, _ = identify_tamperer(cur_progid)
+                if name:
+                    tamperer = f" [{name}]"
+            self.log_callback(f"⚠ 检测到批量篡改（{batch_label}）：{tamperer}一次修改了 {len(batch_exts)} 个扩展名的打开方式（第{level}级防护），已升级防护", "warn")
+            log_event("ALL", "批量篡改", "检测到", f"分组={cur_progid}({batch_label}), 扩展名数={len(batch_exts)}, BH{level}" + (f" 篡改者={name}" if name else ""))
+            # 进程打击：虚拟分组ID不用于匹配进程，只打击黑名单
+            enforce_progid = None if cur_progid.startswith("__") else cur_progid
+            # 进程打击：严格模式直接终止；温和模式保持 Untrusted 降权。
+            # 0.8.18-fix1：旧版此处固定 untrusted，用户把强度设为“严格”后
+            # 仍然只降权/冻结，日志看起来“没有打击”。
+            _strike_level = str(self.baseline.config.get("process_strike_level", "gentle"))
+            if _strike_level == "strict":
+                self.log_callback(
+                    "  [严格模式] 批量检测完成；本次批量路径不自动终止进程",
+                    "info")
+            # 严格模式在用户拒绝前也只降权，不自动终止。
+            _strike_action = "untrusted"
+            results = self.process_enforcer.enforce(enforce_progid, action=_strike_action)
+            for name, action, ok, reason in results:
+                status = "成功" if ok else "失败"
+                self.log_callback(f"  进程降权: {name} {action}{status}({reason})", "warn")
+                log_event("PROCESS", action, status, f"{name}({reason})")
+            # 冻结进程：严格模式已经终止，不再重复冻结（否则会刷一条“冻结失败”）
+            if (not self.baseline.config.get("persistent_no_kill", False)
+                    and _strike_level != "strict"):
+                results2 = self.process_enforcer.enforce(enforce_progid, action="freeze")
+                for name, action, ok, reason in results2:
                     status = "成功" if ok else "失败"
-                    self.log_callback(f"  进程打击: {name} {action}{status}({reason})", "warn")
-                    log_event("PROCESS", action, status, f"{name}({reason})")
-                # 冻结进程（如果没开persistent_no_kill）
-                if not self.baseline.config.get("persistent_no_kill", False):
-                    results2 = self.process_enforcer.enforce(enforce_progid, action="freeze")
-                    for name, action, ok, reason in results2:
-                        status = "成功" if ok else "失败"
-                        self.log_callback(f"  进程冻结: {name} {status}({reason})", "warn")
-                # 强锁定所有被该ProgId篡改过的扩展名（ACL+System完整性标签）
-                lock_count = 0
-                for e in batch_exts:
-                    self.persistent_tracker.force_persistent(e)
-                    if self.persistent_tracker.should_lock(e):
-                        # 获取基准中的ProgId用于锁定command键
-                        bl = self.engine.baseline.baseline.get(e, {})
-                        prog_id = _get_prog_id_from_baseline(bl)
-                        ok_cnt, total, dets = lock_all_protected_keys(e, prog_id)
-                        if ok_cnt > 0:
-                            lock_count += 1
-                            self.persistent_tracker.mark_locked(e)
-                        log_event(e, "全位置强锁定", f"{ok_cnt}/{total}", f"批量篡改触发, {dets}")
-                self.log_callback(f"  批量全位置强锁定: {lock_count}/{len(batch_exts)} 个扩展名(7个位置均锁定)", "info")
-                # 弹窗时长+8秒
-                self._notify_extra_seconds = 8
-                # 修复(A1)：完整批量流程跑完后才登记分组为"已处理"，
-                # 保证首个触发阈值的扩展名完整执行打击/锁定/弹窗
-                self.persistent_tracker._batch_progids.add(cur_progid)
-                return  # 批量篡改已处理，不继续弹窗
+                    self.log_callback(f"  进程冻结: {name} {status}({reason})", "warn")
+            # 强锁定所有被该ProgId篡改过的扩展名（ACL+System完整性标签）
+            lock_count = 0
+            lock_positions = 0
+            for e in batch_exts:
+                self.persistent_tracker.force_persistent(e)
+                if self.persistent_tracker.should_lock(e):
+                    # 获取基准中的ProgId用于锁定command键
+                    bl = self.engine.baseline.baseline.get(e, {})
+                    prog_id = _get_prog_id_from_baseline(bl)
+                    ok_cnt, total, dets = lock_all_protected_keys(e, prog_id)
+                    if total:
+                        lock_positions = total
+                    if ok_cnt > 0:
+                        lock_count += 1
+                        self.persistent_tracker.mark_locked(e)
+                    log_event(e, "全位置强锁定", f"{ok_cnt}/{total}", f"批量篡改触发, {dets}")
+            self.log_callback(
+                f"  批量全位置强锁定: {lock_count}/{len(batch_exts)} 个扩展名"
+                f"（每个扩展名 {lock_positions} 个位置）", "info")
+            # 弹窗时长+8秒
+            self._notify_extra_seconds = 8
+            # 修复(A1)：完整批量流程跑完后才登记分组为"已处理"，
+            # 保证首个触发阈值的扩展名完整执行打击/锁定/弹窗
+            self.persistent_tracker._batch_progids.add(cur_progid)
+            return  # 批量篡改已处理，不继续弹窗
 
         # 单扩展名持续篡改：先恢复，再锁定注册表键 + 进程打击，静默不弹窗
         # 高频观察期内再次篡改：立即重新锁定（无需再积累3次）
         in_high_freq = self.persistent_tracker.is_in_high_freq(ext)
+        if in_high_freq and ext not in self.persistent_tracker._persistent_exts:
+            # 高频观察期内再次篡改：先补登记，should_lock 才能命中
+            self.persistent_tracker.force_persistent(ext)
         if (is_persistent or in_high_freq) and self.persistent_tracker.should_lock(ext):
             self._persistent_mode = True
             level = self.persistent_tracker.get_lock_level(ext)
@@ -2226,7 +3721,7 @@ class MonitorThread(threading.Thread):
                 log_event(ext, "恢复", "成功", "持续篡改恢复(已验证)")
             else:
                 log_event(ext, "恢复", "失败", f"持续篡改恢复未通过: {';'.join(dets) if dets else '未知'}")
-            # 强锁定全部7个位置（ACL+System完整性标签）+ 关联扩展名
+            # 强锁定 UserChoice + 三处 command（ACL+System完整性标签）+ 关联扩展名
             bl = self.engine.baseline.baseline.get(ext, {})
             prog_id = _get_prog_id_from_baseline(bl)
             ok_cnt, total, dets = lock_all_protected_keys(ext, prog_id)
@@ -2246,12 +3741,21 @@ class MonitorThread(threading.Thread):
             self.log_callback(f"  {ext} 全位置强锁定{lock_status}{rel_info}（已临时锁定该扩展名的打开方式，防止继续被改；「异常修复」可解除）", "info")
             log_event(ext, "全位置强锁定", lock_status + rel_info, dets)
             self.persistent_tracker.mark_locked(ext)
-            # 进程打击：Untrusted降权（虚拟分组ID不用于匹配进程）
+            # 进程打击：严格模式也不在持续路径自动终止。该路径是静默锁定，
+            # 没有「取消/全部拒绝」可点，自动杀进程会误伤正常应用的批量注册。
+            # 只做 Untrusted 降权（受 automatic_process_actions 开关约束）。
             enforce_progid = None if (cur_progid and cur_progid.startswith("__")) else cur_progid
-            results = self.process_enforcer.enforce(enforce_progid, action="untrusted")
+            _strike_level = str(self.baseline.config.get("process_strike_level", "gentle"))
+            _strike_action = "untrusted"
+            results = self.process_enforcer.enforce(enforce_progid, action=_strike_action)
             for name, action, ok_action, reason in results:
                 status = "成功" if ok_action else "失败"
-                self.log_callback(f"  进程打击: {name} {action}{status}({reason})", "warn")
+                self.log_callback(f"  进程降权: {name} {action}{status}({reason})", "warn")
+                log_event("PROCESS", action, status, f"{name}({reason})")
+            if _strike_level == "strict":
+                self.log_callback(
+                    f"  [严格模式] {ext} 持续篡改已记录；静默锁定，不自动终止进程",
+                    "info")
             return  # 持续篡改静默处理，不弹窗
 
         # 冷却期内：静默恢复+验证，不弹窗
@@ -2292,6 +3796,20 @@ class MonitorThread(threading.Thread):
         log_event(ext, "更改", "检测到", detail_str + (f" 篡改者={name}" if name else ""))
         human_txt = _human_change_text(ext, mismatches, name)
         self.log_callback(f"检测到 {ext} 被更改: {detail_str}{tamperer} |{human_txt}")
+
+        # 0.8.18-fix2：严格模式不再在检测时自动终止进程。
+        # 正常软件批量注册关联时，检测到进程并不等于用户要拒绝；
+        # 必须等用户明确点「拒绝/全部拒绝」后，由 UI 层调用 ProcessEnforcer
+        # 终止匹配进程，避免把正常应用直接杀掉。
+        if new_progid:
+            try:
+                _lvl = str(self.baseline.config.get("process_strike_level", "gentle"))
+            except Exception:
+                _lvl = "gentle"
+            if _lvl == "strict":
+                self.log_callback(
+                    "[严格模式] 已记录篡改；进程终止将等你点击「取消/全部拒绝」后执行",
+                    "info")
 
         # === 先询问后恢复（ask_first）===
         # 普通单次更改：不立即恢复，先弹窗让用户决定。
@@ -2353,19 +3871,23 @@ def lock_userchoice_strong(ext):
     ok1, msg1 = lock_userchoice_key(ext)
     # 第二步：设置System完整性标签
     ok2, msg2 = set_registry_integrity_label(reg_path, "system")
+    # 修复(2026-11-16)：此前只要"完整性标签"成功就返回 True，即使在 ACL
+    # 失败的情况下——调用方据此报告"已强锁定"，而真正拦住 UserChoice 写入的
+    # Deny ACE 并不存在（用户/普通管理员照样能改默认应用）。ACL 是主锁，
+    # 完整性标签只作补充：ACL 失败一律如实报失败。
     if ok1 and ok2:
         return True, "强锁定(ACL+System完整性)"
     elif ok1:
         return True, f"ACL锁定成功, 完整性标签失败({msg2})"
-    elif ok2:
-        return True, f"完整性标签成功, ACL锁定失败({msg1})"
     else:
-        return False, f"均失败: {msg1}; {msg2}"
+        _label_state = "成功" if ok2 else ("失败(" + str(msg2) + ")")
+        return False, "ACL锁定失败({})，完整性标签{}".format(msg1, _label_state)
 
 
 def _get_all_protected_reg_paths(ext, prog_id=None):
     """获取扩展名保护位置的注册表键路径（PowerShell格式）。
-    返回 [(key_name, reg_path), ...]
+    返回 [(key_name, reg_path), ...]：UserChoice 1 条 + （有 ProgId 时）三处
+    shell\\open\\command，共 4 条。
 
     注意：不再包含 .ext 根键（HKCR 的 .ext / HKCU Software Classes 的 .ext /
     HKLM SOFTWARE Classes 的 .ext）的 ACL 锁定——锁定 .ext 根键会拒绝
@@ -2432,45 +3954,146 @@ def _parse_ps_reg_path(ps_path):
     return None, None
 
 
+_LOCK_JOURNAL_SINK = None
+
+
+def set_lock_journal_sink(fn):
+    """注册"加锁清单"记录回调（0.8.10，审查 P0-01/P1-01/P1-02）。
+
+    任何 ACL 加锁/解锁都必须留下(扩展名, ProgId)记录，启动清锁和退出解锁
+    只处理清单里的键，绝不遍历整个基准去重写 DACL——否则会把 .exe/.dll 这类
+    系统关联键的写权限主动放宽。
+    """
+    global _LOCK_JOURNAL_SINK
+    _LOCK_JOURNAL_SINK = fn
+
+
+def _notify_lock_journal(ext, prog_id, locked, ok_cnt, sddl_map=None):
+    try:
+        if _LOCK_JOURNAL_SINK is not None:
+            _LOCK_JOURNAL_SINK(ext, prog_id, bool(locked), int(ok_cnt), sddl_map)
+    except TypeError:
+        # 兼容旧测试/旧回调的 4 参数签名（P1-2 之前注册的 sink）。
+        try:
+            if _LOCK_JOURNAL_SINK is not None:
+                _LOCK_JOURNAL_SINK(ext, prog_id, bool(locked), int(ok_cnt))
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
+def _journal_progids(entry):
+    """取出清单条目里记录的 ProgId 列表（兼容 0.8.12 的 {"progid": x} 单值格式）。"""
+    if not isinstance(entry, dict):
+        return []
+    vals = entry.get("progids")
+    if isinstance(vals, (list, tuple, set)):
+        out = [str(v) for v in vals if v]
+    else:
+        single = entry.get("progid")
+        out = [str(single)] if single else []
+    uniq = []
+    for v in out:
+        if v.lower() not in [u.lower() for u in uniq]:
+            uniq.append(v)
+    return uniq
+
+
+# 0.8.15（审查 R-07）：退出时监控线程可能还在 _recover_with_verify 里，5 秒 join 超时后
+# 主线程开始解锁，后台线程恢复完成又会加锁。置位后 lock_all_protected_keys 直接拒绝。
+_LOCKS_DISABLED = False
+
+
+def set_locks_disabled(flag):
+    """退出流程专用：禁止新的 ACL 加锁，保证"先停线程、再解锁"的语义。"""
+    global _LOCKS_DISABLED
+    _LOCKS_DISABLED = bool(flag)
+
+
+def locks_disabled():
+    return _LOCKS_DISABLED
+
+
+def _sddl_looks_like_opst_lock(sddl):
+    """判断读到的 SDDL 是否已经是本程序的加锁态（不是原始 ACL）。
+
+    旧版本遗留的锁没有 journal 留底；再次加锁时若把当前"锁态"当成原始
+    ACL 存下来，解锁只会恢复成锁态。识别本程序写入的 Deny 0x200006 +
+    System 完整性标签，避免这种假回滚。"""
+    s = str(sddl or "")
+    return "0x00020006" in s and "S-1-16-16384" in s
+
+
 def lock_all_protected_keys(ext, prog_id=None):
-    """强锁定扩展名所有7个保护位置（ACL仅SYSTEM/TI + System完整性标签）。
+    """锁定扩展名的关键保护位置（ACL仅SYSTEM/TI + System完整性标签）。
+    实际范围以 _get_all_protected_reg_paths() 为准：UserChoice 一处 + ProgId
+    的三处 command（无 ProgId 时只有 UserChoice 一处），**不含 .ext 根键**。
     使用ctypes直接设置ACL，不依赖PowerShell。
+    P1-2：加锁前逐个位置读取原始 SDDL，随 lock_journal 持久化，供解锁原样恢复。
     返回 (success_count, total, details)"""
+    if _LOCKS_DISABLED:
+        return 0, 0, "exiting: locks disabled"
     paths = _get_all_protected_reg_paths(ext, prog_id)
     success = 0
     details = []
+    sddl_map = {}
     for key_name, reg_path in paths:
         root, sub_key = _parse_ps_reg_path(reg_path)
         if root is None:
             details.append(f"{key_name}:PATH_PARSE_FAIL")
             continue
+        # 先留底再改：失败时不影响原 ACL；成功时 map 里是加锁前的真实描述符。
+        try:
+            _orig_sddl = _priv.get_registry_acl_sddl(root, sub_key)
+        except Exception:
+            _orig_sddl = None
         ok, msg = set_registry_acl_ctypes(root, sub_key, lock=True)
         if ok:
             success += 1
             details.append(f"{key_name}:OK")
+            if _orig_sddl and not _sddl_looks_like_opst_lock(_orig_sddl):
+                sddl_map[str(reg_path)] = str(_orig_sddl)
         else:
             details.append(f"{key_name}:{msg[:40]}")
+    if success > 0:
+        _notify_lock_journal(ext, prog_id, True, success, sddl_map)
     return success, len(paths), "; ".join(details)
 
 
-def unlock_all_protected_keys(ext, prog_id=None):
-    """解锁扩展名所有7个保护位置（清除ACL限制+完整性标签）。
+def unlock_all_protected_keys(ext, prog_id=None, sddl_map=None):
+    """解锁与 lock_all_protected_keys 相同范围的位置（恢复原始ACL+完整性标签）。
     使用ctypes直接设置ACL。
+    P1-2：sddl_map 是本程序加锁前保存的 {注册表路径: 原始SDDL}；命中时
+    按原始描述符恢复，不再写死 BU/BA 完全控制的宽松 ACL。
+    注意：prog_id 为 None 时路径里只有 UserChoice 一处，ProgId 的三处 command
+    不在本次范围内（调用方需按清单记录的 ProgId 另行解锁）。
     返回 (success_count, total, details)"""
     paths = _get_all_protected_reg_paths(ext, prog_id)
     success = 0
     details = []
+    restored_map = {}
     for key_name, reg_path in paths:
         root, sub_key = _parse_ps_reg_path(reg_path)
         if root is None:
             details.append(f"{key_name}:PATH_PARSE_FAIL")
             continue
-        ok, msg = set_registry_acl_ctypes(root, sub_key, lock=False)
+        _orig_sddl = None
+        if isinstance(sddl_map, dict):
+            _orig_sddl = sddl_map.get(str(reg_path)) or sddl_map.get(reg_path)
+        ok, msg = set_registry_acl_ctypes(root, sub_key, lock=False,
+                                          original_sddl=_orig_sddl)
         if ok:
             success += 1
-            details.append(f"{key_name}:OK")
+            details.append(f"{key_name}:OK" + ("(已恢复原ACL)" if _orig_sddl else "(保守ACL)"))
+            if _orig_sddl:
+                restored_map[str(reg_path)] = str(_orig_sddl)
         else:
             details.append(f"{key_name}:{msg[:40]}")
+    # 只在全部位置都成功时清账：部分失败若清掉 journal，会丢失未恢复位置的
+    # 原始 SDDL 线索，下次启动再也无法按原 ACL 回滚。
+    if success > 0 and success == len(paths):
+        _notify_lock_journal(ext, prog_id, False, success, restored_map)
     return success, len(paths), "; ".join(details)
 
 
@@ -2498,10 +4121,18 @@ class PersistentTracker:
         self._persistent_exts = set()  # 已判定持续篡改的扩展名
         self._batch_progids = set()    # 已判定批量篡改的ProgId
         self._lock_count = {}    # ext -> 累计锁定次数
+        self._unlock_fail_count = {}  # ext -> 连续解锁失败次数（达到上限停止重试）
         # 修复(2026-11-14 P0)：差异签名表属于"持续篡改追踪器"，
         # 此前只加在 ProtectionEngine.__init__，record_change 里访问即
         # AttributeError，监控每轮抛异常 → 一条篡改都检测不到。
         self._ext_last_sig = {}  # ext -> 上次记录的差异签名
+
+    def reset_ext_signature(self, ext):
+        """扩展名已回到基准态：丢弃上次差异签名，使再次出现的同签名重新计数"""
+        try:
+            self._ext_last_sig.pop(ext, None)
+        except Exception:
+            pass
 
     def record_change(self, ext, mismatches):
         """记录一次更改，返回 (is_persistent, is_batch, progid)
@@ -2602,6 +4233,7 @@ class PersistentTracker:
         注册表ACL键的解锁由调用方执行（unlock_all_protected_keys）。"""
         self._locked_exts.pop(ext, None)
         self._lock_count.pop(ext, None)
+        self._unlock_fail_count.pop(ext, None)
         self._persistent_exts.discard(ext)
         self._unlocked_exts.pop(ext, None)  # 退出高频观察
         self._ext_history.pop(ext, None)
@@ -2670,13 +4302,29 @@ class PersistentTracker:
                 return True
         return False
 
+    MAX_UNLOCK_RETRIES = 3
+
     def retry_lock(self, ext, seconds=30):
-        """修复(B2)：解锁失败后重新入队待重试（不递增锁定次数，避免升级锁定时长）"""
+        """解锁失败后重新入队；连续失败达到 MAX_UNLOCK_RETRIES 后停止重试。
+
+        返回 True 表示已重新入队，False 表示达到上限（调用方应输出错误原因）。
+        不递增 _lock_count，避免把“解锁重试”误当成升级锁定。
+        """
         try:
+            n = self._unlock_fail_count.get(ext, 0) + 1
+            self._unlock_fail_count[ext] = n
+            if n > self.MAX_UNLOCK_RETRIES:
+                self._locked_exts.pop(ext, None)
+                self._persistent_exts.discard(ext)
+                return False
             self._locked_exts[ext] = time.time() + seconds
             self._persistent_exts.add(ext)
+            return True
         except Exception:
-            pass
+            return False
+
+    def clear_unlock_fail(self, ext):
+        self._unlock_fail_count.pop(ext, None)
 
     def check_auto_unlock(self):
         """检查到期的锁定键，返回需要解锁的扩展名列表"""
@@ -2691,7 +4339,9 @@ class PersistentTracker:
         return to_unlock
 
     def get_locked_exts(self):
-        return [ext for ext in self._locked_exts if self.is_locked(ext)]
+        # list() 快照：监控线程与 UI 线程会并发锁定/解锁，直接迭代会抛
+        # RuntimeError: dictionary changed size during iteration
+        return [ext for ext in list(self._locked_exts) if self.is_locked(ext)]
 
     def get_batch_progids(self):
         return list(self._batch_progids)
@@ -2718,6 +4368,9 @@ __all__ = [
     'identify_tamperer',
     'lock_all_protected_keys',
     'lock_userchoice_strong',
+    'set_locks_disabled',
+    'locks_disabled',
     'shell_resolved_progid',
     'unlock_all_protected_keys',
 ]
+

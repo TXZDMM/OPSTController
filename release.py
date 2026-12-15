@@ -5,46 +5,58 @@ deploy_final.py / deploy_signed.py / deploy_swap.py / pack_clean.py）。
 
 职责（只做组装与打 zip，不做构建）：
   1. 把 PyInstaller onedir 产物（exe + _internal）拷入发布目录；
-  2. 从项目根 Win32\\ 拷入 6 件 NSudo runtime；
-  3. 把干净 userdata 基准整体拷入发布目录；
-  4. 拷入根 README.md / CHANGELOG.md、本目录 LICENSE / 停止OPSTcontroller.bat；
+  2. 从 OPSTController\\runtime\\（或项目根 Win32\\）拷入 NSudo runtime；
+  3. 默认不携带任何机器基准；仅显式传 --userdata 时拷入指定模板；
+  4. 拷入 README.md / CHANGELOG.md、本目录 LICENSE / 停止OPSTcontroller.bat；
   5. 把发布目录整体打成 zip（UTF-8 文件名，保留目录结构）。
 
 纯标准库实现（argparse / shutil / zipfile），不依赖第三方包。
 
 典型用法（先跑 build.bat 构建，再跑本脚本组装）：
-  python release.py --dist "C:\\Users\\TXZDM\\Desktop\\OPSTcontroller_Release\\dist_tp\\OPSTcontroller"
+  python release.py --dist "C:\\path\\to\\dist\\OPSTController"
 
 幂等约定：发布目录或 zip 已存在且未加 --force 时直接跳过，不默认覆盖。
 """
 import argparse
+import hashlib
 import os
 import shutil
+import subprocess
 import sys
-import tempfile
 import zipfile
 
 # 脚本所在目录 = OPSTController_root（旧 _dist_tmp 所在处）
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-# 项目根目录（含 Win32\、README.md、CHANGELOG.md）
+# 项目根目录（可能含 README.md / CHANGELOG.md；不再强依赖 Win32\）
 PROJECT_ROOT = os.path.dirname(BASE_DIR)
 
-# NSudo runtime 必需的 6 件
-# （Win32\ 下另有 NSudo.json / NSudoAPI.lib / NSudoPluginHost.exe 为多余文件，不打包）
+# NSudo runtime：以仓库内 OPSTController/runtime/ 为准，干净克隆即可组装。
+# 官方 8.2 x64 包没有 MoPlugin.dll；不要再要求这个不存在的文件。
 RUNTIME_FILES = (
     "NSudoLC.exe",
     "NSudoLG.exe",
     "NSudoAPI.dll",
     "NSudoDM.dll",
-    "MoPlugin.dll",
+    "M2.NSudo.dll",
     "NSudo-LICENSE.md",
 )
+
+# 固定 SHA-256：组装时逐件校验，避免 runtime 被替换后仍能出包。
+RUNTIME_SHA256 = {
+    "NSudoLC.exe": "0078824FF64BDBC2640A654E0C0E0392534D146749DED592A150E64354ED280E",
+    "NSudoLG.exe": "871E4F28FE39BCAD8D295AE46E148BE458778C0195ED660B7DB18EB595D00BD8",
+    "NSudoAPI.dll": "B3A1287B4D40D7FB396CD49FFF63A1ACF6E1C5D7131D76B7999058CF103CA33A",
+    "NSudoDM.dll": "D55F34FDE79021338446A2C3BC8DE36E074C473BB3038D8D8CD33DE80BD59168",
+    "M2.NSudo.dll": "0444AE018EE6D1A7720609968A0ECE7D8072B0BF332854243488199863F920B0",
+    "NSudo-LICENSE.md": "FF6063B9A4670832E80BDE30BAC5FE15FF3A3710454BF72D743F085312BA98D9",
+}
 
 # 默认值：均相对脚本目录（OPSTController_root）
 # 修复(C9)：build.bat 缺省 OUTDIR 为桌面 OPSTcontroller_Release，release.py 若
 # 默认读 BASE_DIR/dist_tp 会找不到构建产物——默认先探测桌面构建产物，再回退 dist_tp
 _DESKTOP = os.path.join(os.path.expanduser("~"), "Desktop")
-_AUTO_DIST = os.path.join(_DESKTOP, "OPSTcontroller_Release", "OPSTcontroller")
+# 与 build.bat 的默认输出一致：<输出目录>\dist_tp\OPSTcontroller\
+_AUTO_DIST = os.path.join(_DESKTOP, "OPSTcontroller_Release", "dist_tp", "OPSTcontroller")
 DEFAULT_DIST = _AUTO_DIST if os.path.isdir(_AUTO_DIST) else os.path.join(BASE_DIR, "dist_tp", "OPSTcontroller")
 DEFAULT_OUTDIR = os.path.join(BASE_DIR, "_release_tmp")
 def _read_app_version():
@@ -53,19 +65,20 @@ def _read_app_version():
         import re
         with open(os.path.join(BASE_DIR, "common.py"), "r", encoding="utf-8", errors="replace") as f:
             m = re.search(r'APP_VERSION\s*=\s*"([^"]+)"', f.read())
-        return m.group(1) if m else "0.8.1"
-    except Exception:
-        return "0.8.1"
+        if not m:
+            raise ValueError("common.py 中未找到 APP_VERSION，拒绝用默认版本号打包")
+        return m.group(1)
+    except Exception as e:
+        raise SystemExit("读取 APP_VERSION 失败，终止打包：{}".format(e))
 
 
 APP_VERSION = _read_app_version()
 DEFAULT_ZIP = os.path.join(BASE_DIR, "_release_tmp", "OPSTcontroller-%s.zip" % APP_VERSION)
-# 修复(2026-11-15)：zip 名原先硬编码 OPSTcontroller-0.8.1.zip，版本升到 0.8.2 后
-# 产物仍叫旧名，归档与更新源极易错配。现按 common.py 的 APP_VERSION 动态生成。
-# 干净 userdata 基准固定在 %TEMP%\opst_userdata_good_20261011
-# （优先取 TEMP 环境变量，避免被 TMP 重定向；与出厂检测基准一致）
-_TEMP_DIR = os.environ.get("TEMP") or os.environ.get("TMP") or tempfile.gettempdir()
-DEFAULT_USERDATA = os.path.join(_TEMP_DIR, "opst_userdata_good_20261011")
+# 修复(2026-11-15)：zip 名原先硬编码版本号，升级后产物仍叫旧名、归档易错配。
+# 现按 common.py 的 APP_VERSION 动态生成；版本号唯一来源为 common.py。
+# 默认不携带机器相关 userdata：首次启动应在目标电脑建立本机基准。
+# 只有调用方显式传 --userdata 才打包指定模板，避免把开发机状态带到用户机器。
+DEFAULT_USERDATA = None
 
 
 def parse_args(argv=None):
@@ -80,10 +93,32 @@ def parse_args(argv=None):
     p.add_argument("--zip", default=DEFAULT_ZIP,
                    help="zip 输出路径，默认 %(default)s")
     p.add_argument("--userdata", default=DEFAULT_USERDATA,
-                   help="干净 userdata 基准目录（整体拷入发布目录），默认 %(default)s")
+                   help="可选：显式指定 userdata 模板目录；默认不携带机器基准，首启在本机建立")
     p.add_argument("--force", action="store_true",
                    help="目标已存在时强制覆盖（默认跳过，不覆盖）")
+    p.add_argument("--skip-tests", action="store_true",
+                   help="跳过发版前的测试门禁（不建议；0.8.12 曾带着 1 个必红用例发布）")
     return p.parse_args(argv)
+
+
+def _run_tests():
+    """发版前置门禁：运行 tests/ 下全部用例，非 0 即中止发布（审查 R-04）。
+
+    0.8.12 的测试桩签名与实际实现不一致，全新克隆上 1 项必红却照常发布；
+    守卫用例红了没人发现，等于没有门禁。这里把"红着也能发"堵住。
+    """
+    tests_dir = os.path.join(BASE_DIR, "tests")
+    if not os.path.isdir(tests_dir):
+        print("[release] 警告：找不到 tests 目录，跳过测试门禁")
+        return 0
+    print("[release] 运行测试门禁：python -m unittest discover -s %s" % tests_dir)
+    try:
+        return subprocess.run(
+            [sys.executable, "-m", "unittest", "discover", "-s", tests_dir, "-v"],
+            cwd=BASE_DIR).returncode
+    except Exception as e:
+        print("[release] 测试门禁执行失败：%s" % e)
+        return 1
 
 
 def copy_tree_contents(src, dst):
@@ -97,10 +132,47 @@ def copy_tree_contents(src, dst):
             shutil.copy2(s, d)
 
 
+def _sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest().upper()
+
+
+def _find_runtime_dir():
+    """返回第一个包含全部 RUNTIME_FILES 的 runtime 目录；没有则返回 None。"""
+    candidates = (
+        os.path.join(BASE_DIR, "runtime"),
+        os.path.join(PROJECT_ROOT, "Win32"),
+        os.path.join(BASE_DIR, "Win32"),
+    )
+    for d in candidates:
+        if all(os.path.isfile(os.path.join(d, f)) for f in RUNTIME_FILES):
+            return d
+    return None
+
+
+def _first_existing(*paths):
+    for p in paths:
+        if p and os.path.isfile(p):
+            return p
+    return ""
+
+
 def main(argv=None):
     args = parse_args(argv)
 
-    # ---- 前置校验 ----
+    # ---- 前置校验：测试门禁（审查 R-04） ----
+    if not args.skip_tests:
+        _rc = _run_tests()
+        if _rc != 0:
+            print("[release] 错误：测试未全绿（exit=%d），发布中止。"
+                  "确认无误后可加 --skip-tests 强制跳过（不建议）。" % _rc)
+            return 3
+    else:
+        print("[release] 警告：已跳过测试门禁（--skip-tests）")
+
     if not os.path.isdir(args.dist):
         print("[release] 错误：--dist 产物目录不存在：%s" % args.dist)
         return 2
@@ -113,21 +185,33 @@ def main(argv=None):
     if not os.path.isdir(os.path.join(args.dist, "_internal")):
         print("[release] 错误：--dist 缺少 _internal 目录（onedir 运行依赖），发布中止：%s" % args.dist)
         return 2
-    win32 = os.path.join(PROJECT_ROOT, "Win32")
-    missing_rt = [f for f in RUNTIME_FILES if not os.path.isfile(os.path.join(win32, f))]
-    if missing_rt:
-        print("[release] 错误：Win32\\ 缺少 runtime 文件：%s" % ", ".join(missing_rt))
+    runtime_dir = _find_runtime_dir()
+    if not runtime_dir:
+        print("[release] 错误：找不到完整 NSudo runtime；已查 OPSTController\\runtime\\、"
+              "项目根 Win32\\、OPSTController\\Win32\\，需要文件：%s"
+              % ", ".join(RUNTIME_FILES))
         return 2
-    if not os.path.isdir(args.userdata):
-        print("[release] 错误：--userdata 基准目录不存在：%s" % args.userdata)
+    bad_rt = []
+    for f in RUNTIME_FILES:
+        fp = os.path.join(runtime_dir, f)
+        got = _sha256(fp)
+        exp = RUNTIME_SHA256.get(f)
+        if exp and got != exp:
+            bad_rt.append("%s(期望%s 实际%s)" % (f, exp[:12], got[:12]))
+    if bad_rt:
+        print("[release] 错误：runtime 文件 SHA-256 不匹配，发布中止：%s"
+              % "; ".join(bad_rt))
         return 2
-    # 修复(C11)：userdata 模板结构校验——必须含 config.json 与 baseline.json，
-    # 否则可能是开发机/暂存数据，禁止直接打包
-    for _req in ("config.json", "baseline.json"):
-        if not os.path.isfile(os.path.join(args.userdata, _req)):
-            print("[release] 错误：userdata 模板缺少 %s（疑似非干净模板），发布中止：%s"
-                  % (_req, args.userdata))
+    if args.userdata:
+        if not os.path.isdir(args.userdata):
+            print("[release] 错误：--userdata 基准目录不存在：%s" % args.userdata)
             return 2
+        # 显式模板仍需完整；默认模式不读取任何开发机目录。
+        for _req in ("config.json", "baseline.json"):
+            if not os.path.isfile(os.path.join(args.userdata, _req)):
+                print("[release] 错误：userdata 模板缺少 %s，发布中止：%s"
+                      % (_req, args.userdata))
+                return 2
 
     # ---- 幂等：发布目录已存在且未指定 --force 则跳过 ----
     if os.path.exists(args.outdir):
@@ -163,24 +247,30 @@ def main(argv=None):
     copy_tree_contents(args.dist, args.outdir)
     print("[release] 已拷入 onedir 产物：%s" % args.dist)
 
-    # ---- 2. runtime：从项目根 Win32\ 拷 6 件 NSudo ----
+    # ---- 2. runtime：从 OPSTController\runtime\ 或兼容的 Win32\ 拷入 ----
     rt_dst = os.path.join(args.outdir, "runtime")
     os.makedirs(rt_dst)
     for f in RUNTIME_FILES:
-        shutil.copy2(os.path.join(win32, f), os.path.join(rt_dst, f))
-    print("[release] 已拷入 runtime 6 件：%s" % rt_dst)
+        shutil.copy2(os.path.join(runtime_dir, f), os.path.join(rt_dst, f))
+    print("[release] 已拷入 runtime %d 件（来源 %s）：%s"
+          % (len(RUNTIME_FILES), runtime_dir, rt_dst))
 
-    # ---- 3. userdata 基准整体拷入 ----
-    ud_dst = os.path.join(args.outdir, "userdata")
-    shutil.copytree(args.userdata, ud_dst)
-    print("[release] 已拷入 userdata 基准：%s" % ud_dst)
+    # ---- 3. userdata：默认不携带机器基准，目标机首启自行建立 ----
+    if args.userdata:
+        ud_dst = os.path.join(args.outdir, "userdata")
+        shutil.copytree(args.userdata, ud_dst)
+        print("[release] 已拷入显式指定的 userdata 模板：%s" % args.userdata)
+    else:
+        print("[release] 不携带机器基准；目标机首次启动将建立本机基准")
 
     # ---- 4. 文档与停止脚本拷入发布根 ----
     # 修复(C10)：README/CHANGELOG/LICENSE/停止脚本为发布必需项，缺失即中止
     # （此前仅告警后继续成功，导致发布物文档/逃生脚本缺失）
     docs = [
-        (os.path.join(PROJECT_ROOT, "README.md"), "README.md"),
-        (os.path.join(PROJECT_ROOT, "CHANGELOG.md"), "CHANGELOG.md"),
+        (_first_existing(os.path.join(PROJECT_ROOT, "README.md"),
+                         os.path.join(BASE_DIR, "README.md")), "README.md"),
+        (_first_existing(os.path.join(PROJECT_ROOT, "CHANGELOG.md"),
+                         os.path.join(BASE_DIR, "CHANGELOG.md")), "CHANGELOG.md"),
         (os.path.join(BASE_DIR, "LICENSE"), "LICENSE"),
         (os.path.join(BASE_DIR, "停止OPSTcontroller.bat"), "停止OPSTcontroller.bat"),
     ]

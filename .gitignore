@@ -1,120 +1,28 @@
-# ============ OPSTcontroller 根目录 .gitignore ============
-
-# 第三方 NSudo 完整源码仓库副本：不随本仓库分发（二进制与许可见 Win32/）
-M2Team-NSudo-1010516/
-
-# 本地测试用篡改模拟器（无许可/无签名二进制，不推送；说明见 test/README.md）
-test/LHA_Tamper.exe
-
 # Python 缓存
 __pycache__/
 *.py[cod]
 
-# 构建产物（源码目录下另有 .gitignore，此处双保险）
-OPSTController_root/.venv/
-OPSTController_root/venv/
-OPSTController_root/build/
-OPSTController_root/dist/
-
-# 运行时用户数据（首次运行自动生成，不推送）
-OPSTController_root/userdata/*
-!OPSTController_root/userdata/.gitkeep
-
-# 调试/构建残留（不推送）
-OPSTController_root/build_out.txt
-OPSTController_root/ui_test_out.txt
-OPSTController_root/ui_test6_out.txt
-OPSTController_root/ui_test5_out.txt
-OPSTController_root/ui_test7_out.txt
-OPSTController_root/ui_test8_out.txt
-OPSTController_root/ui_test9_out.txt
-OPSTController_root/stress_out.txt
-OPSTController_root/stress_result.txt
-OPSTController_root/lib_count.txt
-OPSTController_root/clean_mei_probe.py
-OPSTController_root/clean_mei_out.txt
-OPSTController_root/probe*.txt
-OPSTController_root/kill_out*.txt
-OPSTController_root/_dist_tmp/
-OPSTController_root/_pycache_tmp/
-OPSTController_root/_pkg_tmp/
-OPSTController_root/make_zip_out.txt
-OPSTcontroller-*.zip
-seq_inject.txt
-OPSTController_root/kill_probe*.py
-OPSTController_root/kill_probe_out.txt
-OPSTController_root/kill_out*.txt
-OPSTController_root/autostart_probe.py
-OPSTController_root/reg_probe.py
-OPSTController_root/ident_probe.py
-OPSTController_root/rot_test.py
-
-# 编辑器/系统
-.idea/
-.vscode/
-.DS_Store
-Thumbs.db
-
-OPSTController_root/debug_*.txt
-
-OPSTController_root/diag*.txt
-OPSTController_root/shot_log.txt
-
-OPSTController_root/ui1*_out.txt
-
-OPSTController_root/cap_window.py
-OPSTController_root/ui14_check.py
-OPSTController_root/ui14_*.txt
-OPSTController_root/ui_shot*
-
-OPSTController_root/ui15*.py
-OPSTController_root/ui16*.py
-OPSTController_root/ui17*.py
-OPSTController_root/ui15_*.txt
-OPSTController_root/ui16_*.txt
-OPSTController_root/ui17_*.txt
-
-# 2026-10-11 调试/诊断残留（本机路径与调试输出，不推送）
-OPSTController_root/*_out.txt
-OPSTController_root/*_out2.txt
-OPSTController_root/check_lock_now.py
-OPSTController_root/chk_*.py
-OPSTController_root/chk_*_out.txt
-OPSTController_root/deploy_*.py
-OPSTController_root/enum_handles.py
-OPSTController_root/find_*.py
-OPSTController_root/fve_verify.py
-OPSTController_root/mk_test*.txt
-OPSTController_root/prochit*
-OPSTController_root/qer_test.txt
-OPSTController_root/rm_lock.py
-OPSTController_root/ti_del.txt
-OPSTController_root/tl_out.txt
-OPSTController_root/wmic_out.txt
-OPSTController_root/wtest*.txt
-OPSTController_root/*_test.txt
-
-# ============ 2026-10-17 构建/发布收敛补全（对应更改 7 清单） ============
-# 通用虚拟环境与构建产物（不限子目录；上方已有 OPSTController_root/ 限定版，此处补通用版）
+# 虚拟环境与构建产物
 .venv/
 venv/
 build/
 dist/
 dist_tp/
 _dist_tmp/
-
-# Python 字节码 *.pyc（上方 *.py[cod] 已覆盖，此处按更改 7 清单显式列出）
-*.pyc
-
-# release.py 发布组装临时目录（中间产物，不入库）
 _release_tmp/
+OPSTController-*.zip
+*.zip
 
-# 用户运行时数据（保留 userdata/.gitkeep 占位文件，其余内容不入库）
+# 运行时数据（首次运行自动生成，不入库）
 userdata/*
 !userdata/.gitkeep
 
-# 发布 zip 包（改由 GitHub Releases 分发，仓库内不保留任何 zip）
-*.zip
-
-# 调试/构建输出文本（不限子目录）
+# 调试/构建输出
 *_out.txt
+*_out2.txt
+
+# 编辑器/系统
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

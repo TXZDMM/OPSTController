@@ -192,6 +192,13 @@ def main():
             if not _ve_ext:
                 _final_exit(2)
             _ve_ext = _ve_ext.lower().strip()
+            # 修复(2026-11-16)：扩展名来自注册表子键名（可含引号等任意字符），
+            # 由父进程拼进命令行。这里先做形态校验，非法字符直接拒绝，
+            # 避免把 "--verify-ext 的参数" 变成可注入的额外命令行内容。
+            if not _ve_ext.startswith(".") or len(_ve_ext) > 64:
+                _final_exit(2)
+            if any(ch in _ve_ext for ch in '"\\/|&<>^\r\n\t'):
+                _final_exit(2)
             _ve_prog = get_prog_id(_ve_ext)
             _ve_paths = get_extension_paths(_ve_ext, _ve_prog)
             _ve_out = {"ext": _ve_ext, "prog_id": _ve_prog, "items": {}}
@@ -219,7 +226,8 @@ def main():
                 print(f"ERR {_ve_e}", flush=True)
             except Exception:
                 pass
-            _final_exit(1)
+            # 只读子进程直接退出，不走 _final_exit（避免任何 _MEI 清理/父进程调度）
+            os._exit(1)
 
     # --stop 只发送协作式退出事件，不执行 taskkill、TerminateProcess 或提权兜底。
     if "--stop" in sys.argv or "/stop" in sys.argv:
@@ -229,21 +237,40 @@ def main():
             print("未找到可发送退出信号的运行实例。")
         return
 
-    # 单实例检测（--restart参数时跳过）
-    is_restart = "--restart" in sys.argv
+    # 单实例检测（--restart 参数或 OPST_RESTART 环境变量时跳过）
+    # NSudo 8.2 会把 `--restart` 当成自己的未知选项并返回 -1，所以 NSudo 提权
+    # 路径改用环境变量传递重启标记（见 privilege.build_nsudo_target）。
+    is_restart = ("--restart" in sys.argv
+                  or os.environ.get("OPST_RESTART", "") == "1")
     mutex, is_first = create_single_instance_mutex()
     if not is_first and not is_restart:
         result = activate_existing_instance()
         if result is not None:
             return  # 已激活已有实例，退出
-        # 找不到已有窗口（可能残留互斥体），继续正常启动
-        # 修复(2026-11-15)：权限不足导致互斥体/事件打不开时也要留痕，
-        # 否则"两个实例同时跑、互相抢锁"在日志里完全看不到。
+        # 2026-11-28 实测：已有实例时无法唤出窗口（权限不足/托盘隐藏），
+        # 原实现"继续正常启动"→ 两个监控实例并存，各自扫描/自愈/弹窗，
+        # 同一批改动被弹三次，日志里也出现两套"监控线程启动"。
+        # 命名互斥体随进程退出自动释放，不存在"残留互斥体"；这里坚持不再启动。
         try:
-            log_event("SYSTEM", "单实例", "未激活",
-                      "检测到已有实例但无法激活其窗口（权限不足或窗口已隐藏），本次继续启动")
+            log_event("SYSTEM", "单实例", "取消启动",
+                      "已有实例在运行但无法激活其窗口（权限不足或托盘隐藏）；"
+                      "本次启动取消，避免双实例互相抢锁")
         except Exception:
             pass
+        try:
+            _hit = find_instance_window_title()
+            _title = _hit[1] if _hit else ""
+            if _title and f"v{APP_VERSION}" not in _title:
+                _msg = (f"检测到已在运行的旧实例：{_title}\n"
+                        "请在该窗口或托盘菜单中“完全退出”，再重新启动本版本完成升级。\n"
+                        "本次重复启动已取消。")
+            else:
+                _msg = ("OPSTController 已在运行（可能以管理员权限启动）。\n"
+                        "请从任务栏/托盘打开已有窗口；本次重复启动已取消。")
+            ctypes.windll.user32.MessageBoxW(0, _msg, APP_NAME, 0x40)
+        except Exception:
+            pass
+        return
 
     # 严格重写：启动入口只负责权限检查与重启分流，不再混入伪提权
     default_perm = "t"
@@ -269,9 +296,46 @@ def main():
     ti_elevated = actual_ti
 
     if default_perm == "user":
-        ti_elevated = False
-        ti_status = actual_status
-        log_event("SYSTEM", "提权", "跳过", "用户配置 default_permission=user，按当前真实权限运行: " + actual_status)
+        # P2-2：普通用户模式不能只把 ti_elevated 置 False 冒充降权。
+        # 若当前进程实际仍持 TI/SYSTEM token，必须用交互用户 token 重启；
+        # 拿不到用户 token 时回退为真实 TI 运行，并明确告知用户。
+        if actual_ti:
+            if "--user-mode-child" in sys.argv:
+                ti_elevated = True
+                ti_status = actual_status
+                privilege_failure_detail = (
+                    "普通用户模式降权失败：用户 token 启动后仍为 "
+                    + actual_status + "，已回退 TI 运行并执行 HKCU 重映射")
+                log_event("SYSTEM", "提权", "降级失败",
+                          privilege_failure_detail)
+            else:
+                _exe = sys.executable
+                if getattr(sys, "frozen", False):
+                    _child_args = list(sys.argv[1:])
+                else:
+                    _child_args = [os.path.abspath(sys.argv[0])] + list(sys.argv[1:])
+                _child_args = [a for a in _child_args
+                               if a not in ("--restart", "--user-mode-child")]
+                _child_args.extend(["--restart", "--user-mode-child"])
+                _ok, _pid, _msg = spawn_as_interactive_user(
+                    _exe, _child_args, cwd=os.getcwd())
+                if _ok:
+                    log_event("SYSTEM", "提权", "普通用户模式",
+                              f"已用交互用户 token 启动新实例 PID={_pid}，父进程退出")
+                    time.sleep(0.5)
+                    _final_exit(0)
+                ti_elevated = True
+                ti_status = actual_status
+                privilege_failure_detail = (
+                    "普通用户模式降权失败：" + str(_msg)
+                    + "；已回退 TI 运行并执行 HKCU 重映射")
+                log_event("SYSTEM", "提权", "降级失败",
+                          privilege_failure_detail)
+        else:
+            ti_elevated = False
+            ti_status = actual_status
+            log_event("SYSTEM", "提权", "跳过",
+                      "用户配置 default_permission=user，按当前真实权限运行: " + actual_status)
     elif os.environ.get("OPST_SKIP_TI", "") == "1":
         # NSudo子进程已进入，重新检测真实权限（不假设一定是TI/SYSTEM）
         actual_status2, actual_ti2, actual_admin2, actual_integrity2, actual_sid2 = get_real_permission_detail()
