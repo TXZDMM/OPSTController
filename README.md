@@ -2,7 +2,7 @@
 
 Windows 文件关联保护工具（Python + Tkinter）。阻止第三方软件偷偷更改文件扩展名的默认打开方式：实时监控、自动恢复、可锁定、可审计。
 
-当前版本：**0.8.18-fix5**。完整变更见 `CHANGELOG.md`，界面与功能说明见 `docs/OPSTController_0.8.18_更新记录.xlsx`。
+当前版本：**0.8.18-fix7**。完整变更见 `CHANGELOG.md`，界面与功能说明见 `docs/OPSTController_0.8.18_更新记录.xlsx`。
 
 ## 目录
 

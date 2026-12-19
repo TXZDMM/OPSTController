@@ -227,7 +227,7 @@ class TestBaselinePathWhitelist(unittest.TestCase):
             "root": "HKCU",
             "path": r"Software\Classes\1_auto_file\shell\open\command",
             "name": "",
-            "value": '"C:\\Apps\\viewer.exe" "%1"',
+            "value": r'"C:\Program Files\Apps\viewer.exe" "%1"',
             "type": 1,
             "read_ok": True,
         }
@@ -239,6 +239,8 @@ class TestBaselinePathWhitelist(unittest.TestCase):
 
         with patch("engine._get_root", return_value=0x123456), \
              patch("engine.reg_write_value", return_value=True), \
+             patch("common._assoc_resolve_exe",
+                   return_value=r"C:\Program Files\Apps\viewer.exe"), \
              patch("engine.is_baseline_path_allowed", wraps=is_baseline_path_allowed) as allowed, \
              patch("engine.get_prog_id", return_value=None):
             success, fail, details = eng.recover_extension(
@@ -483,6 +485,63 @@ class TestHKCUHandleIsLive(unittest.TestCase):
             self.assertIs(paths["userchoice_progid"][0], sentinel)
         finally:
             privilege.HKCU = old
+
+
+class TestSanitizeLockedDefaults(unittest.TestCase):
+    """2026-12-19 回归（fix6）：`_sanitize_locked_defaults` 里 `_hkcu = _hkcu()`
+    把同名模块级函数遮蔽成局部变量，UnboundLocalError 被 except 吞掉后静默
+    回退到 TI 的 HKCU，P1-3 的 locked_defaults 校验在提权环境下形同虚设。
+    这里锁定：路径型目标必须用实时 `_hkcu()` 句柄校验，而不是回退常量。"""
+
+    @staticmethod
+    def _manager(config):
+        from baseline import BaselineManager
+        mgr = BaselineManager.__new__(BaselineManager)
+        mgr.config = config
+        mgr.save_config = lambda *a, **k: True
+        return mgr
+
+    def test_path_target_checked_with_live_hkcu_handle(self):
+        from unittest.mock import patch
+        sentinel = object()
+        seen = {}
+
+        def _fake_check(target, hkcu_root=None, trusted_publishers=None):
+            seen["target"] = target
+            seen["hkcu_root"] = hkcu_root
+            seen["trusted_publishers"] = trusted_publishers
+            return False, "测试：不可信"
+
+        cfg = {"locked_defaults": {".abc": r"C:\Users\someone\evil.exe"},
+               "trusted_publishers": ["A" * 40]}
+        mgr = self._manager(cfg)
+        with patch("baseline._hkcu", return_value=sentinel) as _m, \
+             patch("baseline.is_safe_lock_target_value", side_effect=_fake_check):
+            mgr._sanitize_locked_defaults()
+        self.assertTrue(_m.called)
+        self.assertIs(seen.get("hkcu_root"), sentinel)  # 不是回退的 HKCU
+        self.assertEqual(seen.get("trusted_publishers"), ["A" * 40])
+        self.assertNotIn(".abc", mgr.config["locked_defaults"])  # 已剔除
+
+    def test_trusted_path_target_is_kept(self):
+        from unittest.mock import patch
+        target = r"C:\Program Files\Apps\viewer.exe"
+        cfg = {"locked_defaults": {".abc": target}}
+        mgr = self._manager(cfg)
+        with patch("baseline._hkcu", return_value=None), \
+             patch("baseline.is_safe_lock_target_value", return_value=(True, "")):
+            mgr._sanitize_locked_defaults()
+        self.assertEqual(mgr.config["locked_defaults"], {".abc": target})
+
+    def test_progid_target_deferred_to_runtime_check(self):
+        from unittest.mock import patch
+        cfg = {"locked_defaults": {".txt": "txtfile"}}
+        mgr = self._manager(cfg)
+        with patch("baseline._hkcu", return_value=None), \
+             patch("baseline.is_safe_lock_target_value",
+                   side_effect=AssertionError("ProgId 目标不应在加载期校验")):
+            mgr._sanitize_locked_defaults()
+        self.assertEqual(mgr.config["locked_defaults"], {".txt": "txtfile"})
 
 
 class TestHumanReadableText(unittest.TestCase):
@@ -910,7 +969,7 @@ class TestLockJournalLifecycle(unittest.TestCase):
         eng = self._engine(config={"lock_journal": {".foo": {"progids": []}}})
         seen = []
 
-        def _fake(ext, pid=None):
+        def _fake(ext, pid=None, _sddl_map=None):
             seen.append(pid)
             eng._record_lock_journal(ext, pid, False, 1)
             return (1, 1, "")
@@ -929,7 +988,7 @@ class TestLockJournalLifecycle(unittest.TestCase):
         eng = self._engine(config=cfg, baseline=bl)
         seen = []
 
-        def _fake(ext, pid=None):
+        def _fake(ext, pid=None, _sddl_map=None):
             seen.append(pid)
             eng._record_lock_journal(ext, pid, False, 1)
             return (1, 1, "")

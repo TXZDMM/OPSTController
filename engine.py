@@ -1025,7 +1025,7 @@ class ProtectionEngine:
                 self.end_journal_batch()
         if skipped:
             log_event(ext, "解锁", "保留共享锁",
-                      "; ".join(skipped) + "；未清除 ACL（这些扩展名的保护仍然有效）")
+                      "; ".join(skipped) + "；ACL 保留")
         try:
             self._last_unlock_details[key] = "; ".join(fail_details)[:800]
         except Exception:
@@ -1163,9 +1163,8 @@ class ProtectionEngine:
                 # "dictionary changed size during iteration" 或写出半新半旧的基准。
                 if self.baseline.clear_userchoice(ext):
                     log_event(ext, "UserChoice", "基准已同步", "按系统回退清空基准中的UserChoice记录")
-                log_event(ext, "UserChoice", "系统回退已验证",
-                          f"ProgId={target_progid}; 删除方式={delete_method}; "
-                          "原用户级默认选择未恢复")
+                log_event(ext, "UserChoice", "系统回退完成",
+                          f"ProgId={target_progid}，删除方式={delete_method}，原默认选择未恢复")
             except Exception as exc:
                 log_event(ext, "UserChoice", "回退异常", repr(exc))
                 return False
@@ -1210,15 +1209,15 @@ class ProtectionEngine:
                 except Exception:
                     pass
             if _progid_is_usable(prog_id):
-                log_event(prog_id, "应用注册", "自愈",
-                          f"open 命令缺失，已按 {hive} 的其它动词命令补回: {cmd}"
-                          + (f"（触发:{reason}）" if reason else ""))
+                log_event(prog_id, "应用注册", "自动修复",
+                          f"已补回 open 命令，来源={hive}: {cmd}"
+                          + (f"，原因={reason}" if reason else ""))
                 return True
-            log_event(prog_id, "应用注册", "自愈失败",
-                      f"尝试补回 open 命令失败（写={wrote}, 来源={hive}）: {cmd}")
+            log_event(prog_id, "应用注册", "自动修复失败",
+                      f"补回 open 命令失败，写={wrote}，来源={hive}: {cmd}")
             return False
         except Exception as exc:
-            log_event(str(prog_id), "应用注册", "自愈异常", str(exc)[:100])
+            log_event(str(prog_id), "应用注册", "自动修复异常", str(exc)[:100])
             return False
 
     def audit_app_registration(self):
@@ -1269,9 +1268,9 @@ class ProtectionEngine:
                 continue
         try:
             log_event("系统", "应用注册", "启动审计",
-                      f"检查 {len(cands)} 个 ProgId；缺 open 命令 {len(missing)} 个；"
-                      f"按规则自愈 {len(healed)} 个"
-                      + (f"；仍不可用: {', '.join(missing[:8])}" if missing else ""))
+                      f"检查 {len(cands)} 个 ProgId，缺 open 命令 {len(missing)} 个，"
+                      f"已修复 {len(healed)} 个"
+                      + (f"；仍无效: {', '.join(missing[:8])}" if missing else ""))
         except Exception:
             pass
         # 2026-11-28 实测：自愈写回的 open 命令会被下一轮检测判成"被篡改"，
@@ -1281,7 +1280,7 @@ class ProtectionEngine:
             try:
                 self._sync_baseline_after_heal(healed)
             except Exception as exc:
-                log_event("系统", "应用注册", "自愈同步基准失败", str(exc)[:100])
+                log_event("系统", "应用注册", "同步基准失败", str(exc)[:100])
         return healed
 
     def _sync_baseline_after_heal(self, healed_progids):
@@ -1307,8 +1306,8 @@ class ProtectionEngine:
             return 0
         try:
             count = self.baseline.update_selected_extensions(exts)
-            log_event("系统", "应用注册", "自愈同步基准",
-                      f"同步 {count} 个扩展名（自愈不视为篡改）")
+            log_event("系统", "应用注册", "同步基准",
+                      f"同步 {count} 个扩展名")
             return count
         except Exception as exc:
             log_event("系统", "应用注册", "自愈同步基准失败", str(exc)[:100])
@@ -1344,8 +1343,8 @@ class ProtectionEngine:
             return 0
         try:
             n = self.baseline.update_selected_extensions(exts)
-            log_event("系统", "基准修复", "同步历史自愈",
-                      f"同步 {n} 个字体扩展名的基准（0.8.10 自愈遗留，不告警）")
+            log_event("系统", "基准修复", "同步历史修复",
+                      f"同步 {n} 个字体扩展名的基准")
             return n
         except Exception:
             return 0
@@ -1412,9 +1411,9 @@ class ProtectionEngine:
             except Exception as _se:
                 _saved = False
                 logger.error(f"空壳 ProgId 基准修复保存异常: {_se}")
-            log_event("SYSTEM", "基准修复", "完成" if _saved else "完成但未落盘",
+            log_event("SYSTEM", "基准修复", "完成" if _saved else "未保存",
                       f"修复 {fixed} 个空壳 ProgId 基准项"
-                      + ("" if _saved else "；基准保存失败，重启后可能重复修复"))
+                      + ("" if _saved else "；保存失败"))
         return fixed
 
     def check_extension(self, ext):
@@ -1478,8 +1477,8 @@ class ProtectionEngine:
                 _pending_map.pop(ext, None)
                 self._uc_manual[ext] = _pending[0]
                 log_event(ext, "UserChoice", "重建后被系统回退",
-                          "自算 Hash 未被 Windows 接受，UserChoice 已被删除/改写；"
-                          "用户原默认应用选择需在系统设置中重新选择")
+                          "Windows 不接受计算的 Hash，UserChoice 已丢失，"
+                          "请在系统设置中重新选择默认应用")
         uc_is_system_default = (
             uc_baseline_none and cur_uc_progid is not None
             and hkcr_default is not None
@@ -1607,8 +1606,8 @@ class ProtectionEngine:
                         _wkey = (key, str(root_name))
                         if _wkey not in self._warned_no_path:
                             self._warned_no_path.add(_wkey)
-                            log_event(ext, "检测", "基准盲区",
-                                      f"{key} 基准有值但无路径(root={root_name})，该位置不参与检测")
+                            log_event(ext, "检测", "基准缺少路径",
+                                      f"{key} 基准有值但缺少路径，root={root_name}，该位置不参与检测")
                     continue
                 name = bl_item.get("name", "")
                 if str(root_name) == "HKCR" and _priv.hkcu_is_remapped():
@@ -1689,8 +1688,8 @@ class ProtectionEngine:
             try:
                 self.baseline.set_userchoice(ext, cur_uc_progid, cur_uc_hash)
                 log_event(ext, "UserChoice", "基准应用已失效，采纳当前",
-                          f"基准 {bl_uc_progid} 已无打开命令（空壳 ProgId），"
-                          f"当前 {cur_uc_progid} 可用；类关联未变，同步基准（不自动恢复）")
+                          f"原 ProgId {bl_uc_progid} 没有打开命令，"
+                          f"改用当前 {cur_uc_progid}，仅同步基准")
             except Exception as _ax:
                 log_event(ext, "UserChoice", "系统归一同步失败", repr(_ax))
 
@@ -1863,10 +1862,10 @@ class ProtectionEngine:
                 if not _ok:
                     _unsafe_items.append(f"{self.ITEM_LABELS.get(_k, _k)}:{_why}")
         if _unsafe_items:
-            log_event(ext, "恢复", "拒绝", "基准命令未通过安全校验: "
+            log_event(ext, "恢复", "拒绝", "命令不安全: "
                       + "; ".join(_unsafe_items)[:500])
             return 0, max(1, len(_unsafe_items)), [
-                "基准命令未通过安全校验，已拒绝恢复（防止 TI 写任意 exe 关联）"
+                "基准中的打开命令不安全，已取消恢复"
             ]
 
         # 0.8.8：恢复前先保证基准 ProgId 自身是可用的应用注册。
@@ -2024,10 +2023,9 @@ class ProtectionEngine:
                             # 于是该扩展名从此"看起来一致"、再也不会被重建。
                             self._uc_pending().pop(ext, None)
                             self._uc_manual[ext] = target_progid
-                            log_event(ext, "UserChoice", "重建失败已降级",
-                                      f"{rebuild_detail}; 已删除UserChoice({del_method})，"
-                                      f"回退类根默认={target_progid}；用户原默认应用选择已丢失，"
-                                      f"需在系统设置中重新选择")
+                            log_event(ext, "UserChoice", "重建失败",
+                                      f"重建 UserChoice 失败，已回退到 {target_progid}，"
+                                      "请在系统设置中重新选择默认应用")
                             if del_ok:
                                 fail += 2
                                 details.append(
@@ -2173,7 +2171,7 @@ class ProtectionEngine:
                 # Windows 判为异常应用并重置默认打开方式。
                 if not _progid_is_dead(cur_progid_after):
                     log_event(ext, "残留ProgId命令", "跳过",
-                              f"{cur_progid_after} 不是死链（真实应用或其可执行文件存在），保留其注册表命令")
+                              f"{cur_progid_after} 仍可用，保留其注册表命令")
                 else:
                     # 修复(2026-11-15 I17)：HKCR 是 HKLM/HKCU 的合并视图，对其删除会
                     # 落到不确定的显式 hive（可能改到全局关联）。只处理两个显式 hive；
@@ -2795,8 +2793,7 @@ class MonitorThread(threading.Thread):
             _apps = self.engine.repair_app_registration()
             if _apps:
                 self.log_callback(
-                    f"注册完整性审计：按规则补回 {len(_apps)} 个应用的 open 命令"
-                    f"（{', '.join(_apps)}）", "warn")
+                    f"启动检查：已补回 {len(_apps)} 个应用的 open 命令: {', '.join(_apps)}", "warn")
         except Exception as e:
             logger.error(f"应用注册修复异常: {e}")
         # 2026-11-28：0.8.10 的字体自愈没有同步基准，升级后会把 .ttf/.ttc 再报一次；
@@ -2804,7 +2801,7 @@ class MonitorThread(threading.Thread):
         try:
             _font_fixed = self.engine.repair_legacy_font_heal()
             if _font_fixed:
-                self.log_callback(f"基准修复：已同步 {_font_fixed} 个字体关联（历史自愈遗留）", "warn")
+                self.log_callback(f"基准修复：已同步 {_font_fixed} 个字体关联", "warn")
         except Exception as e:
             logger.error(f"字体基准修复异常: {e}")
         # 2026-11-28：监控开始前修复"空壳 ProgId"基准（如 PBrush 无 open command），
@@ -2812,7 +2809,7 @@ class MonitorThread(threading.Thread):
         try:
             _fixed = self.engine.repair_dead_baseline()
             if _fixed:
-                self.log_callback(f"启动检查：已修复 {_fixed} 个失效基准项（空壳 ProgId）", "warn")
+                self.log_callback(f"启动检查：已修复 {_fixed} 个失效基准项", "warn")
         except Exception as e:
             logger.error(f"基准修复异常: {e}")
         # #4 事件驱动监控：启动注册表通知线程（失败自动退化为纯轮询）
@@ -2950,8 +2947,8 @@ class MonitorThread(threading.Thread):
             pass
         skipped = sorted(e for e in candidates if e in LOCK_UNLOCKABLE_EXTS)
         if skipped:
-            log_event("SYSTEM", "启动残留锁", "跳过系统扩展",
-                      f"不触碰系统/可执行类扩展: {', '.join(skipped[:8])}")
+            log_event("SYSTEM", "启动残留锁", "跳过",
+                      f"跳过系统扩展: {', '.join(skipped[:8])}")
         candidates = {e for e in candidates if e not in LOCK_UNLOCKABLE_EXTS}
         if not candidates:
             return
@@ -2996,24 +2993,24 @@ class MonitorThread(threading.Thread):
             self.engine.end_journal_batch()
         if ok_total > 0:
             log_event("SYSTEM", "启动残留锁", "解锁",
-                      f"{ok_total}/{fail_total} 位置已解除（清单内、上次运行残留的ACL锁）")
-            self.log_callback(f"启动检查：已解除清单内 {ok_total} 个注册表ACL锁位置", "info")
+                      f"{ok_total}/{fail_total} 个位置已解锁")
+            self.log_callback(f"启动检查：已解锁 {ok_total} 个注册表位置", "info")
         if relock_ext_total > 0:
             # 修复(0.8.15/R-08)：扩展名数与位置数分开报，避免"2100 个位置"
             # 被读成"2100 个扩展名"。
             log_event("SYSTEM", "启动锁定", "重新上锁",
-                      f"扩展名 {relock_ext_ok}/{relock_ext_total}、"
-                      f"位置 {relock_ok}/{relock_total}（用户锁定项/全局锁）")
+                      f"扩展名 {relock_ext_ok}/{relock_ext_total}，"
+                      f"位置 {relock_ok}/{relock_total}")
             self.log_callback(
-                f"启动检查：按用户锁定配置重新上锁 {relock_ext_ok}/{relock_ext_total} 个扩展名"
-                f"（{relock_ok}/{relock_total} 个位置）", "info")
+                f"启动检查：重新上锁 {relock_ext_ok}/{relock_ext_total} 个扩展名，"
+                f"{relock_ok}/{relock_total} 个位置", "info")
 
     def _auto_unlock_check(self):
         """检查并自动解锁到期的锁定键"""
         locked_before = len(self.persistent_tracker.get_locked_exts())
         to_unlock = self.persistent_tracker.check_auto_unlock()
         if to_unlock:
-            self.log_callback(f"[自动解锁] {len(to_unlock)} 个扩展名锁定到期，正在解锁...", "info")
+            self.log_callback(f"{len(to_unlock)} 个扩展名的锁定已到期，正在解锁...", "info")
             log_event("SYSTEM", "自动解锁", "开始", f"{len(to_unlock)}个: {', '.join(to_unlock[:5])}")
         for ext in to_unlock:
             # 修复(0.8.15/R-01/R-02)：按清单记录的 ProgId 解锁，共享 ProgId 保留。
@@ -3038,7 +3035,7 @@ class MonitorThread(threading.Thread):
                         f"  {ext} 解锁连续失败，已停止重试：{_why}", "error")
                     continue
                 log_event(ext, "全位置解锁", "失败重试",
-                          f"{_why}（30秒后重试）")
+                          f"{_why}，30秒后重试")
                 self.log_callback(f"  {ext} 解锁失败，30秒后重试：{_why}", "warn")
                 continue
             try:
@@ -3046,13 +3043,13 @@ class MonitorThread(threading.Thread):
             except Exception:
                 pass
             status = f"{ok_cnt}/{total}位置" if ok_cnt > 0 else f"失败({dets})"
-            self.log_callback(f"  {ext} 全位置解锁{status}，进入10秒高频观察期", "info")
+            self.log_callback(f"  {ext} 已解锁 {status}，10 秒内加强监测", "info")
             log_event(ext, "全位置解锁", "自动", status)
         # 如果没有锁定的键了，进入持续模式冷却（30秒后确认无篡改再关闭）
         if not self.persistent_tracker.get_locked_exts():
             if self._persistent_mode and self._persistent_cooldown_until == 0:
                 self._persistent_cooldown_until = time.time() + 30
-                self.log_callback("持续篡改防护进入冷却期（30秒无篡改后解除）", "info")
+                self.log_callback("持续篡改防护进入冷却期，30 秒后自动解除", "info")
             elif self._persistent_mode and time.time() >= self._persistent_cooldown_until:
                 self._persistent_mode = False
                 self._persistent_cooldown_until = 0
@@ -3103,27 +3100,27 @@ class MonitorThread(threading.Thread):
             blacklist = self.process_enforcer.get_blacklist()
             if not blacklist:
                 return  # 黑名单为空，跳过
-            self.log_callback(f"[黑名单轮询] 开始猎杀，当前黑名单 {len(blacklist)} 项", "info")
-            log_event("PROCESS", "猎杀轮询", "开始", f"黑名单={len(blacklist)}项")
+            self.log_callback(f"检查黑名单进程，共 {len(blacklist)} 项", "info")
+            log_event("PROCESS", "黑名单检查", "开始", f"黑名单={len(blacklist)}项")
             results = self.process_enforcer.hunt_blacklisted_processes()
             if not results:
-                self.log_callback("[黑名单轮询] 未发现运行中的黑名单进程", "info")
+                self.log_callback("未发现运行中的黑名单进程", "info")
                 log_event("PROCESS", "猎杀轮询", "无目标", "")
             for name, terminated, method, is_red in results:
                 red_tag = "[红名单]" if is_red else ""
                 if terminated:
-                    self.log_callback(f"[黑名单轮询] 已终止: {name} ({method}){red_tag}", "warn")
+                    self.log_callback(f"已终止: {name}，{method}{red_tag}", "warn")
                     log_event("PROCESS", "强终止", "成功", f"{name} via {method}{red_tag}")
                 elif "温和档跳过" in str(method):
                     # 更改1：温和档不强杀，仅记录待手动终止（写明原因）
-                    self.log_callback(f"[黑名单轮询] {name} 在运行，温和档暂不自动终止（需手动确认后终止）{red_tag}", "info")
+                    self.log_callback(f"{name} 正在运行，当前为温和模式，未自动终止，需手动确认{red_tag}", "info")
                     log_event("PROCESS", "强终止", "跳过", f"{name} {method}{red_tag}")
                 else:
-                    self.log_callback(f"[黑名单轮询] 终止失败: {name} ({method}){red_tag}", "error")
+                    self.log_callback(f"终止失败: {name}，{method}{red_tag}", "error")
                     log_event("PROCESS", "强终止", "失败", f"{name} via {method}{red_tag}")
         except Exception as e:
             logger.error(f"猎杀黑名单异常: {e}")
-            self.log_callback(f"[黑名单轮询] 异常: {e}", "error")
+            self.log_callback(f"检查黑名单进程异常: {e}", "error")
 
     def _monitor_cycle(self):
         """常规监控周期：检查所有受保护扩展名"""
@@ -3137,7 +3134,7 @@ class MonitorThread(threading.Thread):
         if in_grace and not self._grace_logged:
             self._grace_logged = True
             remaining = int(self._grace_until - time.time())
-            self.log_callback(f"启动宽限期{remaining}秒：仅检测不恢复，如需以当前状态为基准请点击\"备份当前\"")
+            self.log_callback(f"启动宽限期 {remaining} 秒，期间只检测不恢复。如需以当前状态为基准，请点击「备份当前」。")
 
         exts = self.baseline.get_protected_extensions()
         self.last_cycle_count = len(exts)
@@ -3180,9 +3177,8 @@ class MonitorThread(threading.Thread):
                         # 超过 ABSORB_MAX_AGE 即强制转常规处理，进入恢复/降级闭环。
                         if time.time() - _abs[0] > self.ABSORB_MAX_AGE:
                             self._absorbed.pop(ext, None)
-                            log_event(ext, "恢复", "吸收过期",
-                                      f"同一不一致签名持续>{int(self.ABSORB_MAX_AGE)}s，"
-                                      f"不再吸收，转常规恢复/降级判定")
+                            log_event(ext, "恢复", "忽略超时",
+                                      f"同一差异持续超过 {int(self.ABSORB_MAX_AGE)} 秒，不再忽略，改为正常恢复")
                         else:
                             # 值未再变化：仍是程序恢复/系统归一后的已接受状态
                             continue
@@ -3209,7 +3205,7 @@ class MonitorThread(threading.Thread):
                             name, _ = identify_tamperer(new_progid)
                             if name:
                                 tamperer = f" [{name}]"
-                        self.log_callback(f"[宽限期] {ext} 检测到不一致: {'; '.join(detail_parts)}{tamperer}（未恢复）")
+                        self.log_callback(f"[宽限期] {ext} 检测到变化: {'; '.join(detail_parts)}{tamperer}")
                 elif is_locked:
                     # 锁定中检测到更改：说明锁定不完全生效，静默恢复
                     try:
@@ -3218,13 +3214,13 @@ class MonitorThread(threading.Thread):
                         log_event(ext, "恢复", "异常", f"锁定中恢复抛出异常，本轮跳过: {_re}")
                         continue
                     if verified:
-                        log_event(ext, "恢复", "成功", "锁定中静默恢复(已验证)" + self._uc_verdict_suffix(ext))
+                        log_event(ext, "恢复", "成功", "锁定中自动恢复" + self._uc_verdict_suffix(ext))
                     else:
                         # 修复(缺陷#3)：锁定路径恢复验证未通过且仅UserChoice不一致时，
                         # 同样进入 Hash 降级闭环（删UserChoice+HKCR默认写回），
                         # 不得静默吸收/只记日志
                         self._maybe_degrade_only_uc(ext, mismatches)
-                        log_event(ext, "恢复", "失败", f"锁定中恢复未通过: {';'.join(dets) if dets else '未知'}")
+                        log_event(ext, "恢复", "失败", f"锁定中恢复失败: {';'.join(dets) if dets else '未知'}")
                 elif self.app is not None and getattr(self.app, "_pending_ask", None) is not None and ext in self.app._pending_ask:
                     # ask_first 弹窗正在等待用户决定：跳过本轮处理（不累积持续篡改计数、
                     # 不静默恢复），避免用户在点"单次同意"前被误判持续篡改并锁定
@@ -3260,7 +3256,7 @@ class MonitorThread(threading.Thread):
             high_freq = [e for e in list(self.persistent_tracker._unlocked_exts)
                          if self.persistent_tracker.is_in_high_freq(e)]
             self.log_callback(f"[防护状态] 锁定中:{locked_count} 高频观察:{len(high_freq)} 已检测:{checked_count}", "info")
-            log_event("SYSTEM", "防护状态", "统计", f"locked={locked_count}, highfreq={len(high_freq)}, checked={checked_count}")
+            log_event("SYSTEM", "防护状态", "统计", f"锁定={locked_count}，观察={len(high_freq)}，已检测={checked_count}")
 
     def _deep_scan_cycle(self):
         """深层扫描周期"""
@@ -3280,12 +3276,12 @@ class MonitorThread(threading.Thread):
                 else:
                     real_tamper[ext] = mismatches
             if report_only:
-                self.log_callback(f"深层扫描发现 {len(report_only)} 个无效关联/缺失项（仅报告，不自动恢复，可手动深层扫描查看详情）")
+                self.log_callback(f"深层扫描发现 {len(report_only)} 个无效关联或缺失项，仅记录，不自动恢复")
             if real_tamper:
                 self.log_callback(f"深层扫描发现 {len(real_tamper)} 个扩展名不一致")
                 for ext, mismatches in real_tamper.items():
                     if in_grace:
-                        self.log_callback(f"[宽限期] {ext}: {len(mismatches)}项不一致（未恢复）")
+                        self.log_callback(f"[宽限期] {ext}: {len(mismatches)} 项不一致")
                     else:
                         self._handle_change(ext, mismatches)
         if new_exts:
@@ -3294,7 +3290,7 @@ class MonitorThread(threading.Thread):
             # 攻击者批量注册新扩展名关联反而被固化为"正常"。现只登记为待确认项，
             # 基准保持不变；用户确认后再用「备份当前」等入口纳入。
             self._suspicious_new_exts = sorted(set(new_exts))
-            self.log_callback("上述新扩展名未纳入保护基准（避免把可疑写入固化为正常）；如需纳入请使用「备份当前」。", "warn")
+            self.log_callback("新扩展名未加入基准。如需加入，请使用「备份当前」。", "warn")
         if not inconsistencies and not new_exts:
             self.log_callback("深层扫描完成，未发现异常")
 
@@ -3361,7 +3357,7 @@ class MonitorThread(threading.Thread):
                 if _priv.hkcu_is_remapped():
                     _shell_exe = None
                     log_event(ext, "恢复", "Shell校验",
-                              "跳过：TI 视角不能代表交互用户，改用交互用户子进程核验")
+                              "跳过，改用当前用户验证")
                 if _shell_exe and _exp_progid:
                     # 期望 ProgId → 实际 exe 路径；解析失败（如 AppX ProgId 无
                     # shell\open\command）则无法判定，不降级（避免误删有效关联）
@@ -3373,17 +3369,17 @@ class MonitorThread(threading.Thread):
                         _exp_exe = os.path.expandvars(str(_exp_exe)).strip()
                         if _shell_exe.strip().lower() == _exp_exe.lower():
                             log_event(ext, "恢复", "Shell校验",
-                                      f"通过 实际exe={_shell_exe} 期望exe={_exp_exe}")
+                                      f"通过，exe={_shell_exe}")
                         else:
                             log_event(ext, "恢复", "Shell校验",
-                                      f"未采纳 实际exe={_shell_exe} 期望exe={_exp_exe}(ProgId={_exp_progid})，转降级路径")
+                                      f"未采纳，实际={_shell_exe}，期望={_exp_exe}，改用备用恢复")
                             if not self.engine.handle_uc_hash_expiry(ext):
                                 verified = False
                                 total_fail += 1
                                 all_details.append("Shell未采纳且系统回退核验失败")
                     else:
                         log_event(ext, "恢复", "Shell校验",
-                                  f"无法判定(期望ProgId={_exp_progid}无exe路径)，仅记录不降级")
+                                  f"无法判定，{_exp_progid} 没有 exe 路径，仅记录")
                         if any(k in ("userchoice_progid", "userchoice_hash")
                                for k, _, _, _ in mismatches):
                             # 修复(2026-11-26 P3)：无法判定 ≠ 已验证。含 UserChoice
@@ -3392,12 +3388,12 @@ class MonitorThread(threading.Thread):
                             self._uc_confirm_state[ext] = "unknown"
                 else:
                     log_event(ext, "恢复", "Shell校验",
-                              f"无法判定(实际={_shell_exe} 期望={_exp_progid})，仅记录不降级")
+                              f"无法判定，实际={_shell_exe}，期望={_exp_progid}，仅记录")
                     if any(k in ("userchoice_progid", "userchoice_hash")
                            for k, _, _, _ in mismatches):
                         self._uc_confirm_state[ext] = "unknown"
             except Exception as _e:
-                log_event(ext, "恢复", "Shell校验", f"校验异常(不阻断): {_e}")
+                log_event(ext, "恢复", "Shell校验", f"校验异常: {_e}")
 
         # === 独立进程二次检测（交互用户视角终验）===
         # TI 下读 HKCU 为重映射句柄、HKCR 为合并视图，与用户实际所见存在
@@ -3449,25 +3445,25 @@ class MonitorThread(threading.Thread):
                     # 时才降级；期望本就为 None 的恢复（如仅修 hkcr_ext）不适用
                     self._uc_confirm_state[ext] = "degraded"
                     log_event(ext, "恢复", "二次检测",
-                              "用户视角未生效→转Hash降级(删UserChoice+HKCR写回)")
+                              "当前用户下未生效，改用备用恢复")
                     try:
                         if not self.engine.handle_uc_hash_expiry(ext):
                             self._uc_confirm_state[ext] = "unknown"
                             verified = False
                             total_fail += 1
-                            all_details.append("用户视角未生效且系统回退核验失败")
+                            all_details.append("当前用户下未生效，系统回退核验失败")
                     except Exception as _de:
                         self._uc_confirm_state[ext] = "unknown"
                         verified = False
                         total_fail += 1
                         all_details.append(f"系统回退异常: {_de}")
-                        log_event(ext, "恢复", "二次检测", f"降级失败: {_de}")
+                        log_event(ext, "恢复", "二次检测", f"回退失败: {_de}")
                 else:
                     # 无法判定（AppX 动态 ProgId / 用户侧读取失败）
                     self._uc_confirm_state[ext] = "unknown"
             else:
                 log_event(ext, "恢复", "二次检测",
-                          "独立进程派发失败/超时(已由本地读回验证兜底)")
+                          "独立验证超时，改用本地读回验证")
                 if verified:
                     self._uc_confirm_state[ext] = "unknown"
         except Exception:
@@ -3499,16 +3495,16 @@ class MonitorThread(threading.Thread):
             if self.engine.record_uc_failure(ext):
                 if self.engine.handle_uc_hash_expiry(ext):
                     log_event(ext, "恢复", "Hash过期",
-                              "恢复验证未通过且仅UserChoice不一致，系统回退已核验")
+                              "仅 UserChoice 不一致，已回退到系统默认")
                     self.log_callback(
-                        f"{ext} UserChoice Hash 已过期/写回失败，系统回退已核验")
+                        f"{ext} 的 UserChoice Hash 已过期，已回退到系统默认关联")
                 else:
                     self._uc_confirm_state[ext] = "unknown"
                     log_event(ext, "恢复", "Hash过期", "系统回退核验失败，保留原基准")
                     self.log_callback(
-                        f"{ext} UserChoice 回退未能核验，原基准保留，请检查权限和注册表状态", "error")
+                        f"{ext} 回退未能核验，原基准已保留，请检查权限和注册表状态", "error")
         except Exception as _e:
-            log_event(ext, "恢复", "降级异常", repr(_e))
+            log_event(ext, "恢复", "回退异常", repr(_e))
 
     def _uc_verdict_suffix(self, ext):
         """修复(缺陷#2)：恢复成功消息的"用户视角"诚实后缀。
@@ -3516,9 +3512,9 @@ class MonitorThread(threading.Thread):
         "（用户视角未生效，已转降级）"。"""
         st = self._uc_confirm_state.get(ext)
         if st == "unknown":
-            return "（用户视角未确认）"
+            return "，未确认"
         if st == "degraded":
-            return "（用户视角未生效，已转降级）"
+            return "，已改用备用恢复"
         return ""
 
     def _strict_strike(self, ext, progid):
@@ -3543,13 +3539,13 @@ class MonitorThread(threading.Thread):
             lock_target = _locked[ext]
             s, f, dets, verified = self._recover_with_verify(ext, mismatches)
             if verified:
-                log_event(ext, "恢复", "成功", f"锁定强制恢复(锁定目标={lock_target})" + self._uc_verdict_suffix(ext))
-                self.log_callback(f"{ext} 已按锁定目标强制恢复: {lock_target}（锁定中，不弹窗）")
+                log_event(ext, "恢复", "成功", f"已恢复到锁定目标 {lock_target}" + self._uc_verdict_suffix(ext))
+                self.log_callback(f"{ext} 已恢复到锁定目标: {lock_target}")
             else:
                 # 修复(缺陷#3)：锁定目标恢复失败且仅UserChoice不一致 → 转Hash降级
                 self._maybe_degrade_only_uc(ext, mismatches)
-                log_event(ext, "恢复", "失败", f"锁定恢复未通过: {';'.join(dets) if dets else '未知'}")
-                self.log_callback(f"{ext} 锁定强制恢复未通过: {'; '.join(dets) if dets else '未知'}", "warn")
+                log_event(ext, "恢复", "失败", f"恢复到锁定目标失败: {';'.join(dets) if dets else '未知'}")
+                self.log_callback(f"{ext} 恢复到锁定目标失败: {'; '.join(dets) if dets else '未知'}", "warn")
             return
         # 检查本周期是否同意过"这批值"：改成别的值不算已同意（修复 R-01）
         _cur_vals = {m[0]: m[2] for m in mismatches}
@@ -3592,7 +3588,7 @@ class MonitorThread(threading.Thread):
         if was_persistent:
             s, f, dets, verified = self._recover_with_verify(ext, mismatches, max_retries=5)
             if verified:
-                log_event(ext, "恢复", "成功", "持续模式静默恢复(已验证)" + self._uc_verdict_suffix(ext))
+                log_event(ext, "恢复", "成功", "持续篡改自动恢复" + self._uc_verdict_suffix(ext))
             else:
                 # 修复(缺陷#3)：持续模式路径恢复失败且仅UserChoice不一致 → 转Hash降级
                 self._maybe_degrade_only_uc(ext, mismatches)
@@ -3604,7 +3600,7 @@ class MonitorThread(threading.Thread):
                 _persist_action = "freeze" if _persist_level != "strict" else "untrusted"
                 results = self.process_enforcer.enforce(enforce_progid, action=_persist_action)
                 for name, action, ok_action, reason in results:
-                    self.log_callback(f"  升级打击: {name} {action}({'成功' if ok_action else '失败'})", "warn")
+                    self.log_callback(f"  {action} {name}: {'成功' if ok_action else '失败'}", "warn")
             return  # 持续模式不弹窗
 
         # 批量篡改：同一ProgId改多个扩展名 → 强终止进程 + 锁定所有相关扩展名 + 持续模式
@@ -3618,13 +3614,13 @@ class MonitorThread(threading.Thread):
             if cur_progid in self.persistent_tracker._batch_progids:
                 s, f, dets, verified = self._recover_with_verify(ext, mismatches, max_retries=3)
                 if verified:
-                    log_event(ext, "恢复", "成功", "批量分组已处理,静默恢复(已验证)" + self._uc_verdict_suffix(ext))
-                    self.log_callback(f"{ext} 已静默恢复（该批量分组此前已处理，不重复弹窗）", "info")
+                    log_event(ext, "恢复", "成功", "批量分组自动恢复" + self._uc_verdict_suffix(ext))
+                    self.log_callback(f"{ext} 已恢复", "info")
                 else:
                     # 修复(缺陷#3)：批量短路路径恢复失败且仅UserChoice不一致 → 转Hash降级
                     self._maybe_degrade_only_uc(ext, mismatches)
-                    log_event(ext, "恢复", "失败", f"批量分组静默恢复未通过: {';'.join(dets) if dets else '未知'}")
-                    self.log_callback(f"{ext} 静默恢复未通过: {'; '.join(dets) if dets else '未知'}", "warn")
+                    log_event(ext, "恢复", "失败", f"批量分组恢复失败: {';'.join(dets) if dets else '未知'}")
+                    self.log_callback(f"{ext} 恢复失败: {'; '.join(dets) if dets else '未知'}", "warn")
                 return
             batch_exts = self.persistent_tracker.get_batch_exts(cur_progid)
             # 修复 R-01：不再"任一扩展名同意 → 整批免检"。当前扩展名已在上方
@@ -3645,8 +3641,8 @@ class MonitorThread(threading.Thread):
                 name, _ = identify_tamperer(cur_progid)
                 if name:
                     tamperer = f" [{name}]"
-            self.log_callback(f"⚠ 检测到批量篡改（{batch_label}）：{tamperer}一次修改了 {len(batch_exts)} 个扩展名的打开方式（第{level}级防护），已升级防护", "warn")
-            log_event("ALL", "批量篡改", "检测到", f"分组={cur_progid}({batch_label}), 扩展名数={len(batch_exts)}, BH{level}" + (f" 篡改者={name}" if name else ""))
+            self.log_callback(f"⚠ 检测到批量篡改：{tamperer} 一次修改了 {len(batch_exts)} 个扩展名的默认打开方式，已加强保护", "warn")
+            log_event("ALL", "批量篡改", "检测到", f"分组={cur_progid}，扩展名={len(batch_exts)}" + (f" 篡改者={name}" if name else ""))
             # 进程打击：虚拟分组ID不用于匹配进程，只打击黑名单
             enforce_progid = None if cur_progid.startswith("__") else cur_progid
             # 进程打击：严格模式直接终止；温和模式保持 Untrusted 降权。
@@ -3655,22 +3651,22 @@ class MonitorThread(threading.Thread):
             _strike_level = str(self.baseline.config.get("process_strike_level", "gentle"))
             if _strike_level == "strict":
                 self.log_callback(
-                    "  [严格模式] 批量检测完成；本次批量路径不自动终止进程",
+                    "  严格模式：批量检测完成，未自动终止进程",
                     "info")
             # 严格模式在用户拒绝前也只降权，不自动终止。
             _strike_action = "untrusted"
             results = self.process_enforcer.enforce(enforce_progid, action=_strike_action)
             for name, action, ok, reason in results:
                 status = "成功" if ok else "失败"
-                self.log_callback(f"  进程降权: {name} {action}{status}({reason})", "warn")
-                log_event("PROCESS", action, status, f"{name}({reason})")
+                self.log_callback(f"  已降权: {name} {action} {status}，{reason}", "warn")
+                log_event("PROCESS", action, status, f"{name}，{reason}")
             # 冻结进程：严格模式已经终止，不再重复冻结（否则会刷一条“冻结失败”）
             if (not self.baseline.config.get("persistent_no_kill", False)
                     and _strike_level != "strict"):
                 results2 = self.process_enforcer.enforce(enforce_progid, action="freeze")
                 for name, action, ok, reason in results2:
                     status = "成功" if ok else "失败"
-                    self.log_callback(f"  进程冻结: {name} {status}({reason})", "warn")
+                    self.log_callback(f"  已冻结: {name} {status}，{reason}", "warn")
             # 强锁定所有被该ProgId篡改过的扩展名（ACL+System完整性标签）
             lock_count = 0
             lock_positions = 0
@@ -3688,8 +3684,7 @@ class MonitorThread(threading.Thread):
                         self.persistent_tracker.mark_locked(e)
                     log_event(e, "全位置强锁定", f"{ok_cnt}/{total}", f"批量篡改触发, {dets}")
             self.log_callback(
-                f"  批量全位置强锁定: {lock_count}/{len(batch_exts)} 个扩展名"
-                f"（每个扩展名 {lock_positions} 个位置）", "info")
+                f"  已锁定 {lock_count}/{len(batch_exts)} 个扩展名，共 {lock_positions} 个位置", "info")
             # 弹窗时长+8秒
             self._notify_extra_seconds = 8
             # 修复(A1)：完整批量流程跑完后才登记分组为"已处理"，
@@ -3713,14 +3708,14 @@ class MonitorThread(threading.Thread):
                 name, _ = identify_tamperer(cur_progid)
                 if name:
                     tamperer = f" [{name}]"
-            self.log_callback(f"⚠ {ext} 被反复修改（{reason}{tamperer}），已触发第{level}级防护并临时锁定——如属你的正常操作，请点「停止保护」调整后再「备份当前基准」", "warn")
-            log_event(ext, "持续篡改", "检测到", f"BH{level}({reason})" + (f" 篡改者={name}" if name else ""))
+            self.log_callback(f"⚠ {ext} 被反复修改，已临时锁定。如果是正常操作，请先点「停止保护」，调整后再点「备份当前」。", "warn")
+            log_event(ext, "持续篡改", "检测到", f"{reason}" + (f" 篡改者={name}" if name else ""))
             # 先恢复被篡改的值
             s, f, dets, verified = self._recover_with_verify(ext, mismatches, max_retries=3)
             if verified:
-                log_event(ext, "恢复", "成功", "持续篡改恢复(已验证)")
+                log_event(ext, "恢复", "成功", "持续篡改已恢复")
             else:
-                log_event(ext, "恢复", "失败", f"持续篡改恢复未通过: {';'.join(dets) if dets else '未知'}")
+                log_event(ext, "恢复", "失败", f"持续篡改恢复失败: {';'.join(dets) if dets else '未知'}")
             # 强锁定 UserChoice + 三处 command（ACL+System完整性标签）+ 关联扩展名
             bl = self.engine.baseline.baseline.get(ext, {})
             prog_id = _get_prog_id_from_baseline(bl)
@@ -3738,7 +3733,7 @@ class MonitorThread(threading.Thread):
                         rel_locked.append(f"{rel_ext}({r_ok}/{r_total})")
             lock_status = f"{ok_cnt}/{total}位置" if ok_cnt > 0 else f"失败({dets})"
             rel_info = f" 关联锁定: {', '.join(rel_locked)}" if rel_locked else ""
-            self.log_callback(f"  {ext} 全位置强锁定{lock_status}{rel_info}（已临时锁定该扩展名的打开方式，防止继续被改；「异常修复」可解除）", "info")
+            self.log_callback(f"  {ext} 已临时锁定{lock_status}{rel_info}", "info")
             log_event(ext, "全位置强锁定", lock_status + rel_info, dets)
             self.persistent_tracker.mark_locked(ext)
             # 进程打击：严格模式也不在持续路径自动终止。该路径是静默锁定，
@@ -3750,11 +3745,11 @@ class MonitorThread(threading.Thread):
             results = self.process_enforcer.enforce(enforce_progid, action=_strike_action)
             for name, action, ok_action, reason in results:
                 status = "成功" if ok_action else "失败"
-                self.log_callback(f"  进程降权: {name} {action}{status}({reason})", "warn")
+                self.log_callback(f"  进程降权: {name} {action}{status}，{reason}", "warn")
                 log_event("PROCESS", action, status, f"{name}({reason})")
             if _strike_level == "strict":
                 self.log_callback(
-                    f"  [严格模式] {ext} 持续篡改已记录；静默锁定，不自动终止进程",
+                    f"  严格模式：{ext} 持续篡改已记录，已锁定，未终止进程",
                     "info")
             return  # 持续篡改静默处理，不弹窗
 
@@ -3764,17 +3759,17 @@ class MonitorThread(threading.Thread):
             only_uc = all(k in ("userchoice_progid", "userchoice_hash") for k, _, _, _ in mismatches)
             if verified:
                 self.engine.reset_uc_failure(ext)
-                log_event(ext, "恢复", "成功", "冷却期静默恢复(已验证)" + self._uc_verdict_suffix(ext))
+                log_event(ext, "恢复", "成功", "冷却期自动恢复" + self._uc_verdict_suffix(ext))
             elif only_uc and self.engine.record_uc_failure(ext):
                 self.engine.handle_uc_hash_expiry(ext)
-                log_event(ext, "恢复", "Hash过期", "冷却期内检测到Hash过期,已回退到系统默认")
-                self.log_callback(f"{ext} UserChoice Hash 已过期，已自动回退到系统默认关联")
+                log_event(ext, "恢复", "Hash过期", "冷却期内 Hash 过期，已回退到系统默认")
+                self.log_callback(f"{ext} 的 UserChoice Hash 已过期，已回退到系统默认关联")
             else:
                 self.engine.clear_cooldown(ext)
                 if f == 0:
                     log_event(ext, "恢复", "失败", "冷却期验证未通过,已解除冷却")
                 else:
-                    log_event(ext, "恢复", "失败", f"冷却期:{';'.join(dets)},已解除冷却")
+                    log_event(ext, "恢复", "失败", f"冷却期内仍不一致: {';'.join(dets)}，已解除冷却")
             return
 
         # 记录更改细节
@@ -3808,7 +3803,7 @@ class MonitorThread(threading.Thread):
                 _lvl = "gentle"
             if _lvl == "strict":
                 self.log_callback(
-                    "[严格模式] 已记录篡改；进程终止将等你点击「取消/全部拒绝」后执行",
+                    "严格模式：已记录篡改，将在你点击「取消/全部拒绝」后终止进程",
                     "info")
 
         # === 先询问后恢复（ask_first）===
@@ -3838,17 +3833,17 @@ class MonitorThread(threading.Thread):
 
         if verified:
             self.engine.reset_uc_failure(ext)
-            log_event(ext, "恢复", "成功", "默认保护基准(已验证)" + self._uc_verdict_suffix(ext))
-            self.log_callback(f"{ext} 已恢复到基准（已验证）" + self._uc_verdict_suffix(ext))
+            log_event(ext, "恢复", "成功", "自动恢复" + self._uc_verdict_suffix(ext))
+            self.log_callback(f"{ext} 已恢复到基准" + self._uc_verdict_suffix(ext))
             self.engine.set_cooldown(ext)
         elif only_uc and self.engine.record_uc_failure(ext):
             self.engine.handle_uc_hash_expiry(ext)
             log_event(ext, "恢复", "Hash过期", "UserChoice Hash已过期,自动回退到HKCR系统默认关联")
-            self.log_callback(f"{ext} UserChoice Hash 已过期，已自动回退到系统默认关联（建议手动重新设置默认程序后更新基准）")
+            self.log_callback(f"{ext} 的 UserChoice Hash 已过期，已回退到系统默认关联。建议重新设置默认程序后更新基准。")
             self.engine.set_cooldown(ext)
         elif f == 0:
-            log_event(ext, "恢复", "成功", "默认保护基准(验证未通过,可能被持续篡改)")
-            self.log_callback(f"{ext} 已恢复但验证未通过，可能被持续篡改")
+            log_event(ext, "恢复", "成功", "已恢复但验证未通过")
+            self.log_callback(f"{ext} 已恢复，但验证未通过")
         else:
             log_event(ext, "恢复", "失败", f"成功{s}/失败{f}:{';'.join(dets)}")
             self.log_callback(f"{ext} 恢复部分失败: {'; '.join(dets)}")

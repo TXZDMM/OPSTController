@@ -253,8 +253,7 @@ def main():
         # 命名互斥体随进程退出自动释放，不存在"残留互斥体"；这里坚持不再启动。
         try:
             log_event("SYSTEM", "单实例", "取消启动",
-                      "已有实例在运行但无法激活其窗口（权限不足或托盘隐藏）；"
-                      "本次启动取消，避免双实例互相抢锁")
+                      "已有实例在运行，但无法激活其窗口，本次启动取消")
         except Exception:
             pass
         try:
@@ -304,9 +303,9 @@ def main():
                 ti_elevated = True
                 ti_status = actual_status
                 privilege_failure_detail = (
-                    "普通用户模式降权失败：用户 token 启动后仍为 "
+                    "普通用户模式启动失败：用户 token 启动后仍为 "
                     + actual_status + "，已回退 TI 运行并执行 HKCU 重映射")
-                log_event("SYSTEM", "提权", "降级失败",
+                log_event("SYSTEM", "提权", "切换失败",
                           privilege_failure_detail)
             else:
                 _exe = sys.executable
@@ -327,9 +326,9 @@ def main():
                 ti_elevated = True
                 ti_status = actual_status
                 privilege_failure_detail = (
-                    "普通用户模式降权失败：" + str(_msg)
+                    "普通用户模式启动失败 " + str(_msg)
                     + "；已回退 TI 运行并执行 HKCU 重映射")
-                log_event("SYSTEM", "提权", "降级失败",
+                log_event("SYSTEM", "提权", "切换失败",
                           privilege_failure_detail)
         else:
             ti_elevated = False
@@ -424,7 +423,7 @@ def main():
             log_event("SYSTEM", "HKCU重映射", "异常", str(_e))
         if not _remapped:
             log_event("SYSTEM", "HKCU重映射", "失败",
-                      "用户配置单元重映射未成功：用户级关联可能读取不到，本次跳过开机自启写入")
+                      "用户配置单元重映射失败，本次跳过开机自启写入")
 
     # 添加开机自启（仅在 HKCU 指向真实用户配置单元时写入，避免自启写到 .DEFAULT）
     if not is_autostart_set() and _remapped:

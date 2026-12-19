@@ -144,8 +144,7 @@ class ProcessEnforcer:
             try:
                 _iv = verify_userdata_file(blacklist_file)
                 if _iv is False:
-                    logger.warning("userdata 完整性校验不匹配：黑名单文件"
-                                   "（已保留并加载，随后重新签名）")
+                    logger.warning("黑名单文件校验不匹配，已重新签名并保留原内容")
                 with open(blacklist_file, 'r', encoding='utf-8') as f:
                     data = json.load(f)
                     if isinstance(data, dict):
@@ -167,8 +166,7 @@ class ProcessEnforcer:
                 _ih = verify_userdata_file(self._history_file)
                 if _ih is False:
                     # 修复(2026-11-16)：同黑名单，校验不通过不再丢弃历史，改为告警+自愈签名
-                    logger.warning("userdata 完整性校验不匹配：黑名单历史文件"
-                                   "（已保留并加载，随后重新签名）")
+                    logger.warning("黑名单历史文件校验不匹配，已重新签名并保留原内容")
                 with open(self._history_file, 'r', encoding='utf-8') as f:
                     data = json.load(f)
                 if isinstance(data, dict) and "history" in data and isinstance(data.get("history"), dict):
@@ -472,7 +470,7 @@ class ProcessEnforcer:
                     # （command 被指向 notepad.exe 时 path==command exe）
                     if self._is_system_path(path):
                         log_event("PROCESS", "嫌疑", "跳过",
-                                  f"{name}({path}) 位于系统目录，疑似嫁祸，不标记")
+                                  f"{name} {path} 位于系统目录，不标记")
                         continue
                     suspects.append((pid, name, path, "ProgId精确匹配"))
                 elif target_name and name_lower == target_name:
@@ -480,7 +478,7 @@ class ProcessEnforcer:
                     # C:\\Windows\\System32\\notepad.exe），不标记
                     if self._is_system_path(path):
                         log_event("PROCESS", "嫌疑", "跳过",
-                                  f"{name}({path}) 系统目录进程名匹配，疑似嫁祸，不标记")
+                                  f"{name} {path} 位于系统目录且进程名匹配，不标记")
                         continue
                     suspects.append((pid, name, path, "ProgId进程名匹配"))
         return suspects
@@ -786,8 +784,8 @@ class ProcessEnforcer:
                 results.append((name, "终止", ok, f"{reason} [{method}]" if ok else reason))
             elif effective_action == "untrusted":
                 ok, msg = lower_process_integrity(pid, "untrusted")
-                _tag = "（原动作已降级为降权）" if degraded else ""
-                results.append((name, "Untrusted降权", ok, f"{reason}({msg}){_tag}"))
+                _tag = "，已改为降权" if degraded else ""
+                results.append((name, "Untrusted降权", ok, f"{reason}，{msg}{_tag}"))
             elif effective_action == "freeze":
                 ok, msg = suspend_process(pid)
                 results.append((name, "全冻结", ok, f"{reason}({msg})"))

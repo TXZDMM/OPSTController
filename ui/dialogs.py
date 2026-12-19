@@ -665,7 +665,7 @@ class SetupDialog:
         # 底部固定按钮区：必须在选项卡片之前 pack，否则空间不足时会被裁掉
         foot = tk.Frame(self.win)
         foot.pack(fill="x", side="bottom", pady=(0, 18))
-        tk.Button(foot, text="跳过（暂不校准，稍后在设置中建立）",
+        tk.Button(foot, text="跳过，稍后在设置中建立",
                   font=("微软雅黑", 10), width=28, fg="#555",
                   command=self._confirm_skip).pack()
         tk.Label(self.win, text="基准创建后可随时在主界面更新。基准保留5个历史版本。",
@@ -688,7 +688,7 @@ class SetupDialog:
         frame2.pack(fill="x", padx=36, pady=5)
         tk.Label(frame2, text="② 以默认方式为基准",
                  font=("微软雅黑", 12, "bold"), fg="#27ae60").pack(anchor="w")
-        tk.Label(frame2, text="清除所有用户自定义关联，以系统默认关联作为保护基准。\n将清除你所有默认应用设置（如默认浏览器、默认播放器），请谨慎\n可导入已有基准文件，或直接以系统默认创建。",
+        tk.Label(frame2, text="清除所有用户自定义关联，以系统默认关联作为保护基准。\n将清除你所有默认应用设置，如默认浏览器、默认播放器，请谨慎\n可导入已有基准文件，或直接以系统默认创建。",
                  font=("微软雅黑", 9), fg="#c0392b", justify="left").pack(anchor="w", pady=(3, 0))
         tk.Button(frame2, text="选择此方式", font=("微软雅黑", 10),
                   bg="#27ae60", fg="white", width=15,
@@ -922,7 +922,7 @@ class SpecInterceptToast:
             for key, bl_val, cur_val, _ in (mm or []):
                 if key in ("userchoice_progid", "hkcr_ext", "hkcu_ext", "hklm_ext"):
                     if cur_val:
-                        _o = str(bl_val) if bl_val is not None else "（未设置）"
+                        _o = str(bl_val) if bl_val is not None else "未设置"
                         _n = str(cur_val)
                         if _o not in olds:
                             olds.append(_o)

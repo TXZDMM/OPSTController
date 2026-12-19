@@ -401,9 +401,9 @@ def protect_self_process():
                     if not _SetKernelObjectSecurity(hProcess, _DACL_SECURITY_INFORMATION, pSD):
                         err2 = ctypes.get_last_error()
                         return False, f"SetSecurity失败(err={err2})"
-                    return True, "进程保护已启用（降级：DACL拒绝终止，SACL不可用）"
+                    return True, "进程保护已启用，仅用 DACL 拒绝终止"
                 return False, f"SetSecurity失败(err={err})"
-            return True, f"进程保护已启用（{mode}）"
+            return True, f"进程保护已启用，模式={mode}"
         finally:
             _LocalFree(pSD)
     except Exception as e:
@@ -1225,7 +1225,7 @@ def remap_hkcu_to_interactive_user():
     global HKCU, HKCU_REMAPPED
     sid = get_interactive_user_sid()
     if not sid:
-        log_event("SYSTEM", "HKCU重映射", "失败", "无法获取交互式用户SID(WTS+枚举均失败)")
+        log_event("SYSTEM", "HKCU重映射", "失败", "无法获取交互式用户 SID")
         return False
     try:
         user_hive = winreg.OpenKey(HKEY_USERS, sid, 0, KEY_ALL_ACCESS_64)
@@ -1245,7 +1245,7 @@ def remap_hkcu_to_interactive_user():
         # 验证UserChoice路径可读取
         uc_count = len(reg_enum_subkeys(HKCU, USERCHOICE_BASE))
         if test_count < 100:
-            log_event("SYSTEM", "HKCU重映射", "警告", f"用户={verify_user}, SID={sid}, HKCU\\Classes仅{test_count}个扩展名(可能映射错误), UserChoice下{uc_count}项")
+            log_event("SYSTEM", "HKCU重映射", "警告", f"用户={verify_user}, SID={sid}, HKCU\\Classes 仅 {test_count} 个扩展名，可能映射错误，UserChoice 下 {uc_count} 项")
         else:
             log_event("SYSTEM", "HKCU重映射", "成功", f"用户={verify_user}, SID={sid}, HKCU\\Classes扩展名数={test_count}, UserChoice项数={uc_count}")
         HKCU_REMAPPED = True
@@ -2056,7 +2056,7 @@ def create_single_instance_mutex():
         # 修复(B9)：创建失败（如 DACL 拒绝/名称冲突）→ 明确告警，不假装成功
         try:
             log_event("SYSTEM", "单实例", "创建失败",
-                      f"CreateMutexW 返回空句柄 err={_err}，单实例保护降级")
+                      f"CreateMutexW 返回空句柄 err={_err}，单实例保护不可用")
         except Exception:
             pass
         # 修复(2026-11-15)：ERROR_ACCESS_DENIED(5) 说明互斥体已被更高权限的实例
@@ -2441,7 +2441,7 @@ def _force_kill_all_opst():
                     break
         kernel32.CloseHandle(snapshot)
         try:
-            log_event("KillAdmin", "完成", f"强杀结果", f"killed={killed} admin={is_admin()}")
+            log_event("KillAdmin", "完成", "强杀结果", f"killed={killed} admin={is_admin()}")
         except Exception:
             pass
         return killed
@@ -3200,17 +3200,16 @@ def _wait_nsudo_new_instance(timeout=10.0, interval=0.5, known_pids=None):
                 waited = time.time() - first
                 if waited >= _NSUDO_UNREADABLE_GRACE:
                     log_event("NSudo", "验证", "新实例权限不可读但持续存活",
-                              f"PID={pid} 已存活 {waited:.1f}s；NSudo 返回码为 0，"
-                              "按成功接受（子进程会自检并显示真实权限）")
+                              f"PID={pid} 已存活 {waited:.1f} 秒，NSudo 返回码为 0，按成功处理")
                     return True
                 if waited < 0.6:
                     log_event("NSudo", "验证", "新实例权限不可读",
-                              f"PID={pid}，继续观察（TI 子进程 token 常不可读）")
+                              f"PID={pid}，继续观察")
                 continue
             if _sid_new not in (_TI_SID, "S-1-5-18"):
                 log_event("NSudo", "验证", "提权未生效",
-                          f"新实例 PID={pid} token={_sid_new}"
-                          f"（期望 {_TI_SID} 或 S-1-5-18）")
+                          f"新实例 PID={pid} token={_sid_new}，"
+                          f"期望 {_TI_SID} 或 S-1-5-18")
                 continue
             return True
         time.sleep(interval)
@@ -3246,9 +3245,9 @@ def elevate_via_nsudo():
                 log_event("NSudo", "输出", f"返回码={proc.returncode}", out[:500] if out else "(无输出)")
                 if proc.returncode == 0:
                     if _wait_nsudo_new_instance(known_pids=known_pids):
-                        log_event("NSudo", "验证", "已观察到新的 OPSTcontroller 实例（PID 不同于当前进程）", "")
+                        log_event("NSudo", "验证", "已观察到新的 OPSTcontroller 实例", "")
                         return True, out
-                    log_event("NSudo", "验证", "NSudo 命令已返回，但未观察到新实例（可能被拦截或目标未启动）", "")
+                    log_event("NSudo", "验证", "NSudo 命令已返回，但未观察到新实例", "")
                     return False, out
                 return False, out
             except subprocess.TimeoutExpired:

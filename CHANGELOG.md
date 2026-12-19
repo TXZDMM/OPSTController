@@ -4,6 +4,36 @@
 
 ## 0.8.18 — 当前版本
 
+### 2026-12-19 0.8.18-fix7 清理界面与日志文案
+
+- 简化弹窗、按钮说明、状态提示和日志里的括号解释与内部术语，
+  改为简短直白的表述。
+- 恢复、同意、超时等日志文案统一为日常用语，不改变任何判断与处理逻辑。
+- 版本号统一为 0.8.18-fix7（filevers/prodvers = 0, 8, 18, 7）。
+
+### 2026-12-19 0.8.18-fix6 修复 _hkcu 遮蔽与回归测试
+
+- **修复 `_sanitize_locked_defaults` 中 `_hkcu` 被局部变量遮蔽**：原代码
+  `_hkcu = _hkcu()` 把同名模块级函数赋给局部变量，触发 UnboundLocalError
+  后静默回退到 TI 的 HKCU，使 P1-3 的 locked_defaults 校验在提权环境下失效。
+  现改名 `_hkcu_root`，恢复按交互用户句柄校验目标 exe 的行为。
+- **回归测试与当前源码对齐**：`unlock_all_protected_keys` 自 P1-2 起接收
+  `_sddl_map` 参数，两处 mock 补齐签名；白名单用例的测试命令改用
+  Program Files 路径并 mock 解析函数，适配 P1-3 的基准命令可信预检。
+  三套测试共 92 个用例全部通过。
+- **清理**：移除 `privilege.py`、`ui/main_window.py` 中两处无占位符的
+  f-string 前缀。
+
+### 2026-12-19 0.8.18-fix6 复核补丁：版本号同步 + locked_defaults 回归用例
+
+- **版本号未随 fix6 同步**：`common.py` 的 `APP_VERSION` 与 `version_info.txt`
+  仍停在 `0.8.18-fix5`，用 fix6 源码打包会得到文件名、exe 资源版本都是 fix5
+  的包。现统一为 `0.8.18-fix6`（filevers/prodvers = 0, 8, 18, 6）。
+- **新增 `TestSanitizeLockedDefaults` 回归用例（3 个）**：锁住
+  `_sanitize_locked_defaults` 必须把实时 `_hkcu()` 句柄传给
+  `is_safe_lock_target_value`（防 `_hkcu` 遮蔽回归）、不可信路径目标被剔除、
+  可信路径与 ProgId 目标不被误删。测试总数 92 → 95，Windows 本机全绿。
+
 ### 2026-12-10 0.8.18-fix5 复核后续：签名、降权与可发布性
 
 - **P1-3 补 Authenticode（签名链 + 发布者白名单）**：新增 `winverify.py`，
