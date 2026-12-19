@@ -69,6 +69,7 @@ def _diag_callback_error(ctx, exc):
 from baseline import *
 from process import *
 from engine import *
+import autostart as _autostart
 
 class NotificationToast:
     """右下角滑出通知，非模态，超时后默认阻止。
@@ -806,6 +807,7 @@ class DefaultOptionDialog:
 
 
 __all__ = [
+    'AutostartToast',
     'BatchNotificationToast',
     'DefaultOptionDialog',
     'InAppNotice',
@@ -1581,5 +1583,170 @@ class InAppNotice:
             pass
         try:
             self.frame.destroy()
+        except Exception:
+            pass
+
+
+class AutostartToast:
+    """自启动变化确认弹窗：超时/拒绝按自启动基准恢复，同意则更新基准。"""
+
+    WIDTH = 480
+    HEIGHT = 300
+
+    def __init__(self, parent, diffs, on_allow, on_restore, on_closed=None,
+                 timeout=30):
+        self.diffs = list(diffs or [])
+        self.on_allow = on_allow
+        self.on_restore = on_restore
+        self.on_closed = on_closed
+        self.timeout = timeout if timeout and timeout > 0 else 30
+        self.remaining = self.timeout
+        self._closed = False
+        self.close_reason = None
+        self._timer_job = None
+        self._build_ui(parent)
+
+    def _build_ui(self, parent):
+        self.win = tk.Toplevel(parent)
+        self.win.overrideredirect(True)
+        self.win.attributes("-topmost", True)
+        self.win.attributes("-alpha", 0.96)
+        self.win.configure(bg="#2c3e50")
+
+        try:
+            wa = _work_area()
+        except Exception:
+            wa = None
+        if wa:
+            left, top, right, bottom = wa
+            x = max(left + 20, right - self.WIDTH - 30)
+            y = max(top + 20, bottom - self.HEIGHT - 30)
+        else:
+            x = max(20, self.win.winfo_screenwidth() - self.WIDTH - 50)
+            y = max(20, self.win.winfo_screenheight() - self.HEIGHT - 80)
+        self.win.geometry(f"{self.WIDTH}x{self.HEIGHT}+{x}+{y}")
+
+        top_bar = tk.Frame(self.win, bg="#f39c12", height=5)
+        top_bar.pack(fill="x")
+        top_bar.pack_propagate(False)
+        content = tk.Frame(self.win, bg="#34495e")
+        content.pack(fill="both", expand=True, padx=14, pady=(10, 8))
+
+        head = tk.Frame(content, bg="#34495e")
+        head.pack(fill="x")
+        tk.Label(head, text="检测到自启动项变化",
+                 font=("微软雅黑", 12, "bold"), fg="#ecf0f1",
+                 bg="#34495e", anchor="w").pack(side="left")
+        self.timer_label = tk.Label(head, text=f"{self.remaining}秒后恢复基准",
+                                    font=("微软雅黑", 8), fg="#95a5a6",
+                                    bg="#34495e")
+        self.timer_label.pack(side="right")
+
+        body = tk.Frame(content, bg="#34495e")
+        body.pack(fill="both", expand=True, pady=(8, 4))
+        lines = []
+        for d in self.diffs[:6]:
+            lines.append(_autostart.describe_diff(d).replace("\n", " / "))
+        if len(self.diffs) > 6:
+            lines.append(f"……另有 {len(self.diffs) - 6} 项")
+        text = "\n".join(lines) if lines else "自启动项发生变化"
+        txt = tk.Label(body, text=text, font=("微软雅黑", 8),
+                       fg="#bdc3c7", bg="#34495e", anchor="nw",
+                       justify="left", wraplength=self.WIDTH - 50)
+        txt.pack(fill="both", expand=True)
+
+        btn_row = tk.Frame(content, bg="#34495e")
+        btn_row.pack(fill="x", pady=(8, 0))
+        self.allow_btn = tk.Button(
+            btn_row, text="允许本次并更新基准", font=("微软雅黑", 9, "bold"),
+            command=self._do_allow, relief="flat", bg="#27ae60", fg="white",
+            activebackground="#2ecc71", activeforeground="white",
+            cursor="hand2", padx=12, pady=5)
+        self.allow_btn.pack(side="left", padx=(0, 8))
+        self.restore_btn = tk.Button(
+            btn_row, text="拒绝并恢复基准", font=("微软雅黑", 9, "bold"),
+            command=self._do_restore, relief="flat", bg="#c0392b", fg="white",
+            activebackground="#e74c3c", activeforeground="white",
+            cursor="hand2", padx=12, pady=5)
+        self.restore_btn.pack(side="left")
+
+        tk.Label(content, text="同意会写入基准；拒绝或超时会恢复。",
+                 font=("微软雅黑", 7), fg="#7f8c8d", bg="#34495e",
+                 anchor="w", justify="left", wraplength=self.WIDTH - 50
+                 ).pack(fill="x", pady=(6, 0))
+
+        self._progress = tk.Frame(self.win, bg="#f39c12", height=2)
+        self._progress.pack(fill="x", side="bottom")
+        try:
+            self._tick()
+        except Exception:
+            pass
+
+    def _tick(self):
+        if self._closed:
+            return
+        try:
+            self.timer_label.config(text=f"{max(0, self.remaining)}秒后恢复基准")
+            if self.remaining <= 0:
+                self._close("timeout")
+                return
+            self.remaining -= 1
+            self._timer_job = self.win.after(1000, self._tick)
+        except Exception:
+            pass
+
+    def _do_allow(self):
+        self._close("consent")
+
+    def _do_restore(self):
+        self._close("reject")
+
+    def _close(self, reason):
+        if self._closed:
+            return
+        self._closed = True
+        self.close_reason = reason
+        try:
+            if self._timer_job:
+                self.win.after_cancel(self._timer_job)
+        except Exception:
+            pass
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
+        try:
+            if reason == "consent":
+                if self.on_allow:
+                    self.on_allow(self.diffs)
+            else:
+                if self.on_restore:
+                    self.on_restore(self.diffs, reason)
+        except Exception:
+            pass
+        try:
+            if self.on_closed:
+                self.on_closed(self)
+        except Exception:
+            pass
+
+    def dismiss(self):
+        """停止保护/退出时静默关闭，不触发同意/恢复回调。"""
+        if self._closed:
+            return
+        self._closed = True
+        self.close_reason = "dismiss"
+        try:
+            if self._timer_job:
+                self.win.after_cancel(self._timer_job)
+        except Exception:
+            pass
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
+        try:
+            if self.on_closed:
+                self.on_closed(self)
         except Exception:
             pass

@@ -166,7 +166,7 @@ def _popen(cmd, **kwargs):
 APP_NAME = "OPSTcontroller"
 
 
-APP_VERSION = "0.8.18-fix7"
+APP_VERSION = "0.8.18-fix8"
 
 
 MUTEX_NAME = "OPSTcontroller_SingleInstance_Mutex"

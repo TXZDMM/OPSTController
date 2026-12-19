@@ -30,6 +30,7 @@ from tkinter import ttk, scrolledtext, messagebox
 from common import *
 from privilege import *
 import privilege as _priv
+import autostart as _autostart
 
 
 def _hkcu():
@@ -1413,6 +1414,13 @@ class BaselineManager:
             # P1-3：locked_defaults 是 TI 写回路径的输入，加载时必须校验目标
             # 可执行文件/ProgId 的 open 命令，不能只校验路径形态。
             self._sanitize_locked_defaults()
+            # 自启动基准同样来自可写配置文件：加载时按位置白名单清洗，
+            # 防止被篡改的基准在恢复时写入任意注册表/计划任务路径。
+            if _autostart.migrate_autostart_config(self.config):
+                try:
+                    self.save_config()
+                except Exception:
+                    pass
 
     def _sanitize_locked_defaults(self):
         """丢弃 locked_defaults 中不可信的目标（P1-3）。
@@ -1584,6 +1592,8 @@ class BaselineManager:
             "baseline_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "extension_count": len(filtered),
         })
+        if _autostart._is_windows():
+            new_config["autostart"] = _autostart.autostart_baseline_snapshot()
         self._push_history()
         if not self._commit_baseline_state(filtered, new_config):
             raise OSError("基准或配置保存失败，未切换到导入的基准")
@@ -1659,6 +1669,9 @@ class BaselineManager:
             "extension_count": len(new_baseline),
             "baseline_skipped": skipped,
         })
+        # 自启动基准与扩展名基准同一时刻生成，后续由监控线程按此保留
+        if _autostart._is_windows():
+            new_config["autostart"] = _autostart.autostart_baseline_snapshot()
         if not self._commit_baseline_state(new_baseline, new_config):
             log_event("ALL", "创建基准", "失败", "基准或配置保存失败，旧状态保持不变")
             return 0
@@ -1955,6 +1968,65 @@ class BaselineManager:
     def get_protected_extensions(self):
         with self._lock:
             return list(self.baseline.keys())
+
+    def get_autostart_config(self):
+        """返回清洗后的自启动配置结构（不直接暴露内存原对象）。"""
+        with self._lock:
+            auto = self.config.get("autostart")
+            if not isinstance(auto, dict):
+                return {"enabled": True, "baseline": {}, "baseline_time": ""}
+            raw = auto.get("baseline", {})
+            raw = copy.deepcopy(raw) if isinstance(raw, dict) else {}
+            return {
+                "enabled": bool(auto.get("enabled", True)),
+                "baseline": _autostart.sanitize_autostart_baseline(raw),
+                "baseline_time": str(auto.get("baseline_time", "")),
+            }
+
+    def get_autostart_baseline(self):
+        return self.get_autostart_config().get("baseline", {})
+
+    def update_autostart_baseline(self, snapshot=None, reason="用户更新自启动基准"):
+        """以当前（或传入）自启动快照重建自启动基准并保存。"""
+        with self._lock:
+            old_config = copy.deepcopy(self.config)
+            auto = _autostart.autostart_baseline_snapshot(snapshot)
+            auto["enabled"] = True
+            self.config["autostart"] = auto
+            if not self.save_config(previous_config=old_config):
+                return False, 0
+            return True, len(auto.get("baseline", {}))
+
+    def accept_autostart_diffs(self, diffs):
+        """同意自启动变化：把变化后的当前项并入自启动基准。"""
+        with self._lock:
+            old_config = copy.deepcopy(self.config)
+            auto = self.config.setdefault("autostart", {})
+            if not isinstance(auto.get("baseline"), dict):
+                auto["baseline"] = {}
+            changed = 0
+            for d in diffs or []:
+                if _autostart.apply_autostart_consent_to_baseline(self.config, d):
+                    changed += 1
+            if changed and not self.save_config(previous_config=old_config):
+                return False, 0
+            return True, changed
+
+    def ensure_autostart_baseline(self):
+        """旧配置升级：首次运行若缺少自启动基准，以当前状态初始化一次。"""
+        if not _autostart._is_windows():
+            return False, 0
+        with self._lock:
+            auto = self.config.get("autostart")
+            if (isinstance(auto, dict) and isinstance(auto.get("baseline"), dict)
+                    and auto.get("baseline_time")):
+                return False, len(auto.get("baseline", {}))
+            old_config = copy.deepcopy(self.config)
+            snap = _autostart.autostart_baseline_snapshot()
+            self.config["autostart"] = snap
+            if not self.save_config(previous_config=old_config):
+                return False, 0
+            return True, len(snap.get("baseline", {}))
 
     def get_baseline_item(self, ext, key):
         with self._lock:

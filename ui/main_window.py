@@ -36,6 +36,7 @@ from process import *
 from engine import *
 from engine import _progid_is_usable  # 2026-11-28：下划线符号不进 star-import
 from engine import set_locks_disabled  # 0.8.15：退出期禁止新增加锁（R-07）
+import autostart as _autostart
 from ui.dialogs import *
 
 # 模块级导入自检：SetupDialog/NotificationToast/BatchNotificationToast 等 UI 组件
@@ -106,6 +107,9 @@ class MainWindow:
         self.monitor = None
         self.active_toasts = []  # 当前活动的通知列表
         self._popup_queue = []   # 单个模式下的弹窗队列：[(ext, mismatches, recover_result, extra_timeout, ask_first), ...]
+        self._autostart_pending = {}
+        self._pending_autostart_ids = set()
+        self._autostart_toast = None
         self._popup_queue_active = False  # 队列是否正在处理（有弹窗显示中）
         self._popup_last_reason = None    # 上一个弹窗关闭原因："consent"/"timeout"
         self._popup_timeout_reset_after = None  # 2s短超时恢复到正常配置的计时器
@@ -352,6 +356,7 @@ class MainWindow:
         # （默认应用与配置备份已分别并入扩展名页、设置页；日志页从设置页进入）
         # 规格(2026-11-20)：完整移除「异常修复」菜单项及其下属子功能
         for key, text in [("home", "状态"), ("exts", "扩展名·默认应用"),
+                          ("autostart", "自启动锁定"),
                           ("history", "防护记录"),
                           ("settings", "设置·配置与备份"), ("about", "关于")]:
             item = self._make_nav_item(nav, key, text)
@@ -376,12 +381,9 @@ class MainWindow:
         self._scroll_canvases = []
         self._scroll_bound = False
         self._build_page_home(content)
-        # 扩展名页（上：锁定框）内嵌默认应用（下）
-        _exts_body = self._build_page_exts(content)
-        try:
-            self._build_page_defapps(_exts_body, embed=True)
-        except Exception:
-            pass
+        # 扩展名默认应用已合并为同一张卡片（锁定工具与受保护默认应用列表）
+        self._build_page_exts(content)
+        self._build_page_autostart(content)
         self._build_page_history(content)
         # 规格(2026-11-20)：异常修复页整页不再构建（菜单项已移除）
         self._build_page_log(content)
@@ -481,6 +483,8 @@ class MainWindow:
         self._wheel_active.clear()
         if key == "exts":
             self._refresh_ext_page()
+        if key == "autostart":
+            self._autostart_load()
         if key == "settings":
             # 切到设置页时强制重排基准按钮（覆盖容器未映射/事件未触发的场景）
             rf = getattr(self, "_settings_flow_refresh", None)
@@ -1113,21 +1117,20 @@ class MainWindow:
     def _build_page_exts(self, parent):
         page = tk.Frame(parent, bg=self.C["bg"])
         self._pages["exts"] = page
-        self._mk_page_header(page, "扩展名", "保护范围与基准信息")
+        self._mk_page_header(page, "扩展名·默认应用", "锁定扩展名默认打开方式 · 配置自动保存")
         body = self._mk_scroll_container(page)
 
-        card, cb = self._mk_card(body, "统计信息")
-        self._ext_info_var = tk.StringVar(value="保护扩展名：—\n基准模式：—\n基准时间：—")
-        tk.Label(cb, textvariable=self._ext_info_var, font=("微软雅黑", 10),
-                 fg=self.C["text2"], bg=self.C["card"], anchor="w", justify="left"
-                 ).pack(fill="x", pady=2)
-
-        # ============ 单扩展名锁定工具（三区布局） ============
+        # ============ 单扩展名锁定 + 受保护默认应用列表（合并为一张卡片） ============
         lock_card, lock_cb = self._mk_card(
-            body, "单扩展名锁定工具",
-            "锁定扩展名的默认打开方式，配置自动保存在文件中")
+            body, "扩展名默认应用锁定",
+            "输入扩展名或从列表选择，锁定/解除锁定默认打开方式；下方列出全部受保护扩展名")
 
-        # ---- ① 顶部：扩展名配置区 ----
+        self._ext_info_var = tk.StringVar(value="保护扩展名：—\n基准模式：—\n基准时间：—")
+        tk.Label(lock_cb, textvariable=self._ext_info_var, font=("微软雅黑", 9),
+                 fg=self.C["text2"], bg=self.C["card"], anchor="w", justify="left"
+                 ).pack(fill="x", pady=(0, 4))
+
+        # ---- 顶部：目标扩展名 + 锁定操作 ----
         ext_cfg = tk.Frame(lock_cb, bg=self.C["card"])
         ext_cfg.pack(fill="x", pady=(2, 6))
         tk.Label(ext_cfg, text="目标扩展名", font=("微软雅黑", 9), fg=self.C["text2"],
@@ -1140,7 +1143,7 @@ class MainWindow:
                         ".csv", ".json", ".xml", ".py", ".js", ".css"]
         self._lock_ext_var = tk.StringVar()
         self._lock_ext_entry = ttk.Combobox(ext_cfg, textvariable=self._lock_ext_var,
-                                            values=_common_exts, font=("微软雅黑", 9))
+                                            values=_common_exts, font=("微软雅黑", 9), width=22)
         try:
             self._lock_ext_entry.configure(
                 background=self.C["btn"], foreground=self.C["text"],
@@ -1153,67 +1156,45 @@ class MainWindow:
         self._lock_ext_entry.bind("<<ComboboxSelected>>", lambda e: self._lock_ext_refresh_info())
         self._lock_ext_var.trace_add("write", lambda *a: self._lock_ext_refresh_info())
 
-        # ---- ② 中部：核心操作与信息区（左右分栏） ----
+        # ---- 当前程序信息 + 锁定按钮 ----
         core = tk.Frame(lock_cb, bg=self.C["card"])
         core.pack(fill="x", pady=4)
-        # 左栏：竖向操作按钮组（等宽等高）
         left_ops = tk.Frame(core, bg=self.C["card"])
         left_ops.pack(side="left", padx=(0, 12))
         self._mk_button(left_ops, "锁定为当前程序", self._lock_ext_pick_current,
                         kind="primary").pack(fill="x", pady=2)
         self._mk_button(left_ops, "锁定为其他程序", self._lock_ext_pick_other).pack(fill="x", pady=2)
-        # 右栏：当前程序信息展示区（与按钮组水平对齐）
         info = tk.Frame(core, bg=self.C["card"], highlightbackground=self.C["card_border"],
                         highlightthickness=1)
         info.pack(side="left", fill="both", expand=True)
         tk.Label(info, text="当前选中程序", font=("微软雅黑", 8), fg=self.C["text3"],
-                 bg=self.C["card"], anchor="w").pack(fill="x", padx=10, pady=(6, 0))
+                 bg=self.C["card"], anchor="w").pack(fill="x", padx=10, pady=(5, 0))
         self._lock_cur_name = tk.Label(info, text="未选择程序", font=("微软雅黑", 11, "bold"),
                                        fg=self.C["text"], bg=self.C["card"], anchor="w")
-        self._lock_cur_name.pack(fill="x", padx=10, pady=(2, 4))
+        self._lock_cur_name.pack(fill="x", padx=10, pady=(1, 2))
         tk.Label(info, text="程序路径", font=("微软雅黑", 8), fg=self.C["text3"],
                  bg=self.C["card"], anchor="w").pack(fill="x", padx=10)
         self._lock_cur_path = tk.Label(info, text="", font=("微软雅黑", 8),
                                        fg=self.C["text2"], bg=self.C["card"],
                                        anchor="w", justify="left")
-        self._lock_cur_path.pack(fill="x", padx=10, pady=(2, 6))
+        self._lock_cur_path.pack(fill="x", padx=10, pady=(1, 5))
         self._lock_full_path = ""
-        # 悬停显示完整路径：使用独立提示框（tooltip），不改变路径标签自身文字，
-        # 避免文字伸缩导致鼠标移出反复触发的抖动
         self._lock_cur_path.bind("<Enter>", self._lock_tooltip_show)
         self._lock_cur_path.bind("<Leave>", self._lock_tooltip_hide)
         self._lock_tooltip_win = None
 
-        # ---- ③ 底部：已锁定程序管理区 ----
-        tk.Label(lock_cb, text="已锁定扩展名列表", font=("微软雅黑", 9, "bold"),
-                 fg=self.C["text"], bg=self.C["card"], anchor="w").pack(fill="x", pady=(8, 2))
-        lk_list_frame = tk.Frame(lock_cb, bg=self.C["card"])
-        lk_list_frame.pack(fill="x", pady=2)
-        self._locked_ext_listbox = tk.Listbox(
-            lk_list_frame, font=("微软雅黑", 9), height=5,
-            bg=self.C["btn"], fg=self.C["text"], selectbackground=self.C["nav_sel"],
-            relief="flat", highlightthickness=0, activestyle="none")
-        self._locked_ext_listbox.pack(side="left", fill="x", expand=True)
-        _sb = tk.Scrollbar(lk_list_frame, orient="vertical",
-                           command=self._locked_ext_listbox.yview)
-        _sb.pack(side="right", fill="y")
-        self._locked_ext_listbox.config(yscrollcommand=_sb.set)
-        self._locked_ext_listbox.bind("<<ListboxSelect>>", self._lock_ext_on_select)
-        lk_ops = tk.Frame(lock_cb, bg=self.C["card"])
-        lk_ops.pack(fill="x", pady=(4, 0))
-        # 右下角：解除锁定（仅选中后激活）
-        self._lock_unlock_btn = self._mk_button(lk_ops, "解除锁定", self._lock_ext_unlock,
-                                                width=10, kind="danger")
-        self._lock_unlock_btn.configure(state="disabled")
-        self._lock_unlock_btn.pack(side="right")
-        self._mk_button(lk_ops, "刷新状态", self._refresh_locked_ext_list,
-                        width=10).pack(side="right", padx=(0, 8))
-        self._lock_ext_status = tk.Label(lock_cb, text="", font=("微软雅黑", 9),
-                                         fg=self.C["text2"], bg=self.C["card"],
-                                         anchor="w", justify="left")
-        self._lock_ext_status.pack(fill="x", pady=(0, 4))
+        # ---- 嵌入受保护扩展名的默认应用列表（统计/搜索/列表/解绑） ----
+        self._build_page_defapps(lock_cb, embed=True)
+
+        # 底部状态提示（复用默认应用列表已创建的状态标签）
+        self._lock_ext_status = getattr(self, "_defapps_status", None)
+        if self._lock_ext_status is None:
+            self._lock_ext_status = tk.Label(lock_cb, text="", font=("微软雅黑", 9),
+                                             fg=self.C["text2"], bg=self.C["card"],
+                                             anchor="w", justify="left")
+            self._lock_ext_status.pack(fill="x", pady=(2, 4))
+        self._defapps_status = self._lock_ext_status
         self._lock_row_map = {}
-        self._refresh_locked_ext_list()
         return body
 
     def _lock_ext_normalize(self):
@@ -1443,50 +1424,14 @@ class MainWindow:
             return str(target)
 
     def _lock_ext_on_select(self, _e=None):
-        """列表选中：激活解除锁定按钮"""
-        try:
-            sel = self._locked_ext_listbox.curselection()
-            if sel and hasattr(self, "_lock_unlock_btn"):
-                self._lock_unlock_btn.configure(state="normal")
-            elif hasattr(self, "_lock_unlock_btn"):
-                self._lock_unlock_btn.configure(state="disabled")
-        except Exception:
-            pass
+        """兼容旧列表选中回调（新界面使用 Treeview）。"""
+        return
 
     def _refresh_locked_ext_list(self):
-        """刷新锁定扩展名列表（每行：扩展名 | 关联程序名称 | 程序路径）"""
+        """锁定列表由 `_build_page_defapps` 的 Treeview 统一刷新。"""
         try:
-            locked = self.baseline_mgr.config.get("locked_defaults", {}) or {}
-            self._locked_ext_listbox.delete(0, tk.END)
-            self._lock_row_map = {}
-            idx = 0
-            for ext in sorted(locked.keys()):
-                target = str(locked[ext])
-                if _lock_target_to_progid(target) != target:
-                    disp_name = os.path.splitext(os.path.basename(target))[0]
-                    disp_path = target
-                else:
-                    name, _ = identify_tamperer(target)
-                    disp_name = name or target
-                    disp_path = progid_to_path(target) or target
-                    if str(target).lower().startswith("appx") and disp_path == target:
-                        disp_path = "商店应用，无文件路径"
-                status = ""
-                try:
-                    cur = get_prog_id(ext)
-                    if cur and cur.lower() == _lock_target_to_progid(target).lower():
-                        status = "  ✓"
-                    elif cur:
-                        status = f"  ✗ 当前={cur}"
-                    else:
-                        status = "  ○"
-                except Exception:
-                    status = "  ?"
-                self._locked_ext_listbox.insert(
-                    tk.END, f"{ext} | {disp_name} | {self._lock_shorten(disp_path, 40)}{status}")
-                self._lock_row_map[idx] = ext
-                idx += 1
-            self._lock_ext_on_select()
+            if hasattr(self, "_defapps_tv"):
+                self._defapps_load()
         except Exception:
             pass
 
@@ -1566,13 +1511,11 @@ class MainWindow:
 
     def _lock_ext_unlock(self):
         """解除选中的扩展名锁定项"""
-        sel = self._locked_ext_listbox.curselection()
-        if not sel:
-            self._lock_ext_status.config(text="请先在列表中选中要解除锁定的扩展名", fg=self.C["warn"])
-            return
-        ext = self._lock_row_map.get(sel[0])
+        ext = None
+        if getattr(self, "_defapps_row", None):
+            ext = self._defapps_row[0]
         if not ext:
-            self._lock_ext_status.config(text="无法解析选中的锁定项，请刷新列表后重试", fg=self.C["warn"])
+            self._lock_ext_status.config(text="请先在列表中选中要解除锁定的扩展名", fg=self.C["warn"])
             return
         try:
             cfg = self.baseline_mgr.config
@@ -3000,6 +2943,14 @@ class MainWindow:
         用于停止保护/备份吸收/程序退出：此前只停监控线程，弹窗继续留在屏幕上
         倒计时，60 秒后照样恢复，用户看到"已经停了它还在动"。"""
         closed = 0
+        try:
+            if getattr(self, "_autostart_toast", None) is not None:
+                self._autostart_toast.dismiss()
+                self._autostart_toast = None
+            self._autostart_pending.clear()
+            self._pending_autostart_ids.clear()
+        except Exception:
+            pass
         for toast in list(getattr(self, "active_toasts", []) or []):
             try:
                 toast._closed = True
@@ -4523,6 +4474,386 @@ class MainWindow:
         self._repair_set_status("启动宽限期已重置")
         self._append_log("[异常修复] 启动宽限期已重置", "success")
 
+    # ======================= 自启动锁定页 =======================
+    def _build_page_autostart(self, parent):
+        page = tk.Frame(parent, bg=self.C["bg"])
+        self._pages["autostart"] = page
+        self._mk_page_header(page, "自启动锁定",
+                             "锁定启动项、服务、计划任务、启动文件夹等 · 按基准保留并检测新增/修改")
+        body = self._mk_scroll_container(page)
+        card, cb = self._mk_card(
+            body, "开机自启动项",
+            "首次建立基准后会持续监控：新增、修改、删除均弹窗确认；拒绝或超时按基准恢复")
+
+        stats = tk.Frame(cb, bg=self.C["card"])
+        stats.pack(fill="x", pady=(2, 8))
+        self._autostart_stats = {}
+        for label in ["基准项", "当前项", "与基准不一致", "基准时间"]:
+            f = tk.Frame(stats, bg=self.C["card"])
+            f.pack(side="left", padx=(0, 22))
+            tk.Label(f, text=label, font=("微软雅黑", 8), fg=self.C["text3"],
+                     bg=self.C["card"]).pack(anchor="w")
+            v = tk.Label(f, text="—", font=("微软雅黑", 10, "bold"),
+                         fg=self.C["accent"], bg=self.C["card"])
+            v.pack(anchor="w")
+            self._autostart_stats[label] = v
+
+        bar = tk.Frame(cb, bg=self.C["card"])
+        bar.pack(fill="x", pady=(0, 6))
+        tk.Label(bar, text="类别:", font=("微软雅黑", 9), fg=self.C["text2"],
+                 bg=self.C["card"]).pack(side="left")
+        self._autostart_filter_var = tk.StringVar(value="全部")
+        cbx = ttk.Combobox(bar, textvariable=self._autostart_filter_var,
+                           values=["全部", "启动项", "服务", "计划任务",
+                                   "启动文件夹", "公共启动文件夹", "组策略启动脚本",
+                                   "组策略登录脚本", "启动开关", "系统登录"],
+                           state="readonly", width=14, font=("微软雅黑", 9))
+        cbx.pack(side="left", padx=(4, 12))
+        cbx.bind("<<ComboboxSelected>>", lambda e: self._autostart_apply_filter())
+        tk.Label(bar, text="搜索:", font=("微软雅黑", 9), fg=self.C["text2"],
+                 bg=self.C["card"]).pack(side="left")
+        self._autostart_search = tk.Entry(bar, font=("微软雅黑", 9), width=16,
+                                          bg=self.C["btn"], fg=self.C["text"],
+                                          insertbackground=self.C["text"], relief="flat")
+        self._autostart_search.pack(side="left", padx=(4, 10))
+        self._autostart_search.bind("<KeyRelease>", lambda e: self._autostart_apply_filter())
+        self._mk_button(bar, "刷新", self._autostart_load, kind="primary").pack(side="right")
+        self._mk_button(bar, "以当前为基准", self._autostart_update_baseline).pack(side="right", padx=(0, 6))
+        self._mk_button(bar, "恢复全部为基准", self._autostart_restore_all).pack(side="right", padx=(0, 6))
+        self._mk_button(bar, "导出清单", self._autostart_export).pack(side="right", padx=(0, 6))
+
+        from tkinter import ttk as _ttk
+        tv_frame = tk.Frame(cb, bg=self.C["card"])
+        tv_frame.pack(fill="both", expand=True)
+        cols = ("category", "name", "location", "status", "detail")
+        self._autostart_tv = _ttk.Treeview(tv_frame, columns=cols, show="headings",
+                                           style="Defapps.Treeview", height=14)
+        for cid, (txt, w) in {
+            "category": ("类别", 110), "name": ("名称", 200),
+            "location": ("位置", 320), "status": ("状态", 80),
+            "detail": ("内容", 320),
+        }.items():
+            self._autostart_tv.heading(cid, text=txt)
+            self._autostart_tv.column(cid, width=w, anchor="w",
+                                      stretch=(cid in ("name", "location", "detail")))
+        self._autostart_tv.tag_configure("ok", foreground="#7ee787")
+        self._autostart_tv.tag_configure("added", foreground="#58a6ff")
+        self._autostart_tv.tag_configure("changed", foreground="#ffa657")
+        self._autostart_tv.tag_configure("removed", foreground="#ff7b72")
+        vsb = _ttk.Scrollbar(tv_frame, orient="vertical", command=self._autostart_tv.yview)
+        self._autostart_tv.configure(yscrollcommand=vsb.set)
+        self._autostart_tv.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+        self._autostart_tv.bind("<<TreeviewSelect>>", self._autostart_select)
+        self._autostart_all_rows = []
+        self._autostart_row_map = {}
+        self._autostart_loading = False
+        self._autostart_status = tk.Label(cb, text="等待扫描…", font=("微软雅黑", 9),
+                                          fg=self.C["text3"], bg=self.C["card"],
+                                          anchor="w", justify="left", wraplength=900)
+        self._autostart_status.pack(fill="x", pady=(5, 2))
+        self.root.after(120, self._autostart_load)
+
+    def _autostart_scan_and_diff(self):
+        base = self.baseline_mgr.get_autostart_baseline()
+        cur = _autostart.snapshot_autostart()
+        diffs = _autostart.diff_autostart(base, cur)
+        return base, cur, diffs
+
+    def _autostart_load(self):
+        if not hasattr(self, "_autostart_tv"):
+            return
+        if getattr(self, "_autostart_loading", False):
+            return
+        self._autostart_loading = True
+        try:
+            self._autostart_status.config(text="正在扫描自启动项…", fg=self.C["text3"])
+        except Exception:
+            pass
+
+        def work():
+            try:
+                base, cur, diffs = self._autostart_scan_and_diff()
+                diff_map = {d["id"]: d for d in diffs}
+                rows = []
+                for idn in sorted(set(base.keys()) | set(cur.keys())):
+                    b = base.get(idn)
+                    c = cur.get(idn)
+                    d = diff_map.get(idn)
+                    item = c or b or {}
+                    if d is None:
+                        status, tag = "正常", "ok"
+                        detail = (c or b or {}).get("value", "")
+                    elif d["kind"] == "added":
+                        status, tag = "新增", "added"
+                        detail = (c or {}).get("value", "")
+                    elif d["kind"] == "removed":
+                        status, tag = "已删除", "removed"
+                        detail = (b or {}).get("value", "")
+                    else:
+                        status, tag = "已修改", "changed"
+                        detail = f"原：{(b or {}).get('value','')} → 现：{(c or {}).get('value','')}"
+                    rows.append({
+                        "id": idn,
+                        "category": str(item.get("category", "")),
+                        "name": str(item.get("name", "")),
+                        "location": str(item.get("location", "")),
+                        "status": status,
+                        "detail": detail,
+                        "tag": tag,
+                    })
+                auto_cfg = self.baseline_mgr.get_autostart_config()
+                self._ui_post(lambda: self._autostart_apply_data(
+                    rows, len(base), len(cur), len(diffs), auto_cfg.get("baseline_time", "")))
+            except Exception as e:
+                self._ui_post(lambda err=e: self._autostart_load_done(f"扫描失败: {err}", False))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _autostart_apply_data(self, rows, nbase, ncur, ndiff, btime):
+        self._autostart_all_rows = rows
+        self._autostart_apply_filter()
+        try:
+            self._autostart_stats["基准项"].config(text=str(nbase))
+            self._autostart_stats["当前项"].config(text=str(ncur))
+            self._autostart_stats["与基准不一致"].config(
+                text=str(ndiff), fg=self.C["error"] if ndiff else self.C["success"])
+            self._autostart_stats["基准时间"].config(
+                text=(btime or "未建立")[-14:] if btime else "未建立",
+                font=("微软雅黑", 9, "bold"))
+        except Exception:
+            pass
+        if nbase == 0:
+            self._autostart_status.config(
+                text="尚未建立自启动基准。点击「以当前为基准」保存当前自启动项，或重新创建扩展名基准时自动建立。",
+                fg=self.C["warn"])
+        elif ndiff == 0:
+            self._autostart_status.config(text=f"当前 {ncur} 项自启动与基准完全一致", fg=self.C["success"])
+        else:
+            self._autostart_status.config(text=f"检测到 {ndiff} 项与基准不一致，将在保护启动后弹窗确认或恢复", fg=self.C["warn"])
+        self._autostart_load_done("", True)
+
+    def _autostart_apply_filter(self):
+        if not hasattr(self, "_autostart_tv"):
+            return
+        cat = self._autostart_filter_var.get() if hasattr(self, "_autostart_filter_var") else "全部"
+        kw = self._autostart_search.get().strip().lower() if hasattr(self, "_autostart_search") else ""
+        rows = getattr(self, "_autostart_all_rows", []) or []
+        if cat and cat != "全部":
+            rows = [r for r in rows if r.get("category") == cat]
+        if kw:
+            rows = [r for r in rows if kw in (r.get("name", "") + " " + r.get("location", "") + " " + r.get("detail", "")).lower()]
+        try:
+            self._autostart_tv.delete(*self._autostart_tv.get_children())
+            self._autostart_row_map = {}
+            for i, r in enumerate(rows):
+                iid = str(i)
+                self._autostart_row_map[iid] = r
+                self._autostart_tv.insert("", "end", iid=iid, values=(
+                    r["category"], r["name"], r["location"], r["status"], r["detail"]),
+                    tags=(r["tag"],))
+        except Exception:
+            pass
+
+    def _autostart_select(self, _e=None):
+        try:
+            sel = self._autostart_tv.selection()
+            if not sel:
+                return
+            r = self._autostart_row_map.get(sel[0])
+            if r:
+                self._autostart_status.config(
+                    text=f"[{r['status']}] {r['category']} | {r['name']} | {r['location']} | {r['detail']}",
+                    fg=self.C["warn"] if r["status"] != "正常" else self.C["text2"])
+        except Exception:
+            pass
+
+    def _autostart_load_done(self, msg, ok):
+        self._autostart_loading = False
+        if msg and not ok:
+            try:
+                self._autostart_status.config(text=msg, fg=self.C["error"])
+            except Exception:
+                pass
+
+    def _autostart_update_baseline(self):
+        if not messagebox.askyesno(
+                "以当前为基准",
+                "将重新扫描系统当前全部自启动项，并把这些项保存为新的自启动基准。\n\n"
+                "之后任何新增、修改、删除都会按新基准检测并弹窗确认。是否继续？"):
+            return
+
+        def work():
+            try:
+                snap = _autostart.snapshot_autostart()
+                ok, n = self.baseline_mgr.update_autostart_baseline(snap, "手动更新自启动基准")
+                self._ui_post(lambda: self._after_autostart_baseline(ok, n))
+            except Exception as e:
+                self._ui_post(lambda err=e: self._append_log(f"建立自启动基准失败: {err}", "error"))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _after_autostart_baseline(self, ok, n):
+        if ok:
+            self._append_log(f"自启动基准已更新，共 {n} 项", "success")
+            self._autostart_status.config(text=f"已保存自启动基准，共 {n} 项", fg=self.C["success"])
+            self._autostart_load()
+        else:
+            self._append_log("自启动基准保存失败", "error")
+            self._autostart_status.config(text="自启动基准保存失败，请查看日志", fg=self.C["error"])
+
+    def _autostart_restore_all(self):
+        if not messagebox.askyesno(
+                "恢复全部为基准",
+                "将扫描当前所有自启动项，并把新增/修改/删除的项全部恢复为自启动基准状态。\n\n是否继续？"):
+            return
+
+        def work():
+            try:
+                base, cur, diffs = self._autostart_scan_and_diff()
+                if not diffs:
+                    self._ui_post(lambda: self._autostart_status.config(
+                        text="当前没有需要恢复的自启动变化", fg=self.C["success"]))
+                    return
+                ok_n, fail_n, details = self.engine.restore_autostart_diffs(diffs)
+                for d in diffs:
+                    try:
+                        changes = [{"item": f"{d.get('category','')}/{d.get('name','')}",
+                                    "old": (d.get('baseline') or {}).get('value', ''),
+                                    "new": (d.get('current') or {}).get('value', '')}]
+                        self.change_history.add_record(
+                            f"自启动:{d.get('name','')}", "自启动更改", changes,
+                            "auto_blocked" if fail_n == 0 else "auto_blocked",
+                            "success" if fail_n == 0 else "partial",
+                            source={"process_name": "自启动锁定"})
+                    except Exception:
+                        pass
+                self._ui_post(lambda: self._after_autostart_restore(ok_n, fail_n, details))
+            except Exception as e:
+                self._ui_post(lambda err=e: self._append_log(f"恢复自启动失败: {err}", "error"))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _after_autostart_restore(self, ok_n, fail_n, details):
+        if fail_n:
+            self._append_log(f"自启动恢复完成：成功 {ok_n}，失败 {fail_n}；{'; '.join(details[:3])}", "warn")
+            self._autostart_status.config(text=f"恢复完成：成功 {ok_n}，失败 {fail_n}", fg=self.C["warn"])
+        else:
+            self._append_log(f"自启动已全部按基准恢复（{ok_n} 项）", "success")
+            self._autostart_status.config(text=f"已恢复全部 {ok_n} 项自启动", fg=self.C["success"])
+        self._autostart_load()
+
+    def _autostart_export(self):
+        path = filedialog.asksaveasfilename(
+            title="导出自启动清单", defaultextension=".csv",
+            initialfile="OPSTcontroller_自启动清单.csv",
+            filetypes=[("CSV 文件", "*.csv"), ("所有文件", "*.*")])
+        if not path:
+            return
+        try:
+            import csv
+            rows = getattr(self, "_autostart_all_rows", []) or []
+            with open(path, "w", encoding="utf-8-sig", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(["类别", "名称", "位置", "状态", "内容"])
+                for r in rows:
+                    w.writerow([r["category"], r["name"], r["location"], r["status"], r["detail"]])
+            self._append_log(f"自启动清单已导出: {path}", "success")
+        except Exception as e:
+            messagebox.showerror("导出失败", str(e))
+
+    # ---- 监控线程触发的自启动变化弹窗 ----
+    def _on_autostart_diffs(self, diffs):
+        if threading.current_thread() is not threading.main_thread():
+            self._ui_post(lambda d=list(diffs): self._on_autostart_diffs(d))
+            return
+        if not diffs:
+            return
+        for d in diffs:
+            try:
+                self._autostart_pending[d.get("id")] = d
+                self._pending_autostart_ids.add(d.get("id"))
+            except Exception:
+                pass
+        self._autostart_load()
+        if getattr(self, "_autostart_toast", None) is None:
+            self._show_autostart_toast()
+
+    def _show_autostart_toast(self):
+        diffs = list(self._autostart_pending.values())
+        if not diffs:
+            return
+        try:
+            timeout = int(self.baseline_mgr.config.get("notification_timeout", 30) or 30)
+        except Exception:
+            timeout = 30
+        timeout = max(8, min(timeout, 120))
+        self._autostart_toast = AutostartToast(
+            self.root, diffs,
+            on_allow=self._autostart_allow,
+            on_restore=self._autostart_restore,
+            on_closed=self._autostart_toast_closed,
+            timeout=timeout)
+
+    def _autostart_clear_pending(self, diffs):
+        for d in diffs or []:
+            idn = d.get("id")
+            self._autostart_pending.pop(idn, None)
+            self._pending_autostart_ids.discard(idn)
+
+    def _autostart_allow(self, diffs):
+        self._autostart_clear_pending(diffs)
+        def work():
+            ok, n = self.baseline_mgr.accept_autostart_diffs(diffs)
+            for d in diffs:
+                try:
+                    changes = [{"item": f"{d.get('category','')}/{d.get('name','')}",
+                                "old": (d.get('baseline') or {}).get('value', ''),
+                                "new": (d.get('current') or {}).get('value', '')}]
+                    self.change_history.add_record(
+                        f"自启动:{d.get('name','')}", "自启动更改", changes,
+                        "user_consent", "同意并更新基准",
+                        "success" if ok else "fail", source={"process_name": "自启动锁定"})
+                except Exception:
+                    pass
+            def done():
+                if ok:
+                    self._append_log(f"已同意自启动变化并更新基准（{n} 项）", "success")
+                    self._autostart_status.config(text=f"已允许本次变化，基准已更新（{n} 项）", fg=self.C["success"])
+                else:
+                    self._append_log("自启动基准更新失败", "error")
+                self._autostart_load()
+            self._ui_post(done)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _autostart_restore(self, diffs, reason="reject"):
+        self._autostart_clear_pending(diffs)
+        def work():
+            ok_n, fail_n, details = self.engine.restore_autostart_diffs(diffs)
+            for d in diffs:
+                try:
+                    changes = [{"item": f"{d.get('category','')}/{d.get('name','')}",
+                                "old": (d.get('baseline') or {}).get('value', ''),
+                                "new": (d.get('current') or {}).get('value', '')}]
+                    self.change_history.add_record(
+                        f"自启动:{d.get('name','')}", "自启动更改", changes,
+                        "auto_blocked" if fail_n == 0 else "auto_blocked",
+                        "success" if fail_n == 0 else "partial",
+                        source={"process_name": "自启动锁定"})
+                except Exception:
+                    pass
+            def done():
+                self._after_autostart_restore(ok_n, fail_n, details)
+                if reason == "timeout":
+                    self._append_log("自启动确认弹窗超时，已按基准自动恢复", "warn")
+            self._ui_post(done)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _autostart_toast_closed(self, _toast):
+        self._autostart_toast = None
+        if self._autostart_pending:
+            try:
+                self.root.after(150, self._show_autostart_toast)
+            except Exception:
+                pass
+
     def _build_page_history(self, parent):
         """页面：防护记录 —— 历史更改审计（统计概览 + 可搜索记录表格 + 详情/状态检查）"""
         page = tk.Frame(parent, bg=self.C["bg"])
@@ -4808,23 +5139,20 @@ class MainWindow:
             messagebox.showerror(APP_NAME, f"导出失败: {e}")
 
     def _build_page_defapps(self, parent, embed=False):
-        """页面：默认应用 —— 受保护扩展名 × 当前默认打开程序总览，
-        发现异常关联后可直接锁定/解除锁定（替代原诊断页）。
-        embed=True：不建独立页面，把内容追加到传入的滚动容器（与扩展名页合并）"""
+        """受保护扩展名的默认应用列表（嵌入扩展名合并卡片内，不再单独成卡）。"""
         if not embed:
             page = tk.Frame(parent, bg=self.C["bg"])
             self._pages["defapps"] = page
             self._mk_page_header(page, "默认应用",
                                  "查看每个扩展名当前由哪款软件打开，异常关联一键锁定")
             body = self._mk_scroll_container(page)
+            card, cb = self._mk_card(body, "受保护扩展名的默认应用",
+                "选择列表任意行，用上方按钮锁定/解除锁定默认打开方式；搜索框可按扩展名过滤")
         else:
-            body = parent
-        # 统计 + 操作卡
-        card, cb = self._mk_card(body, "受保护扩展名的默认应用",
-            "选择列表任意行，用下方按钮锁定/解除锁定默认打开方式；搜索框可按扩展名过滤")
+            cb = parent
         self._defapps_stats = {}
         stats = tk.Frame(cb, bg=self.C["card"])
-        stats.pack(fill="x", pady=(0, 8))
+        stats.pack(fill="x", pady=(4, 8))
         for label in ["受保护总数", "已锁定", "商店应用", "关联异常"]:
             f = tk.Frame(stats, bg=self.C["card"])
             f.pack(side="left", padx=(0, 14))
@@ -4834,12 +5162,12 @@ class MainWindow:
                          fg=self.C["accent"], bg=self.C["card"])
             v.pack(anchor="w")
             self._defapps_stats[label] = v
-        # 工具栏：搜索 / 筛选 / 刷新
+        # 工具栏：搜索 / 筛选 / 刷新 / 导出
         bar = tk.Frame(cb, bg=self.C["card"])
         bar.pack(fill="x", pady=(0, 6))
         tk.Label(bar, text="搜索扩展名:", font=("微软雅黑", 9),
                  fg=self.C["text2"], bg=self.C["card"]).pack(side="left")
-        self._defapps_search = tk.Entry(bar, font=("微软雅黑", 9), width=16,
+        self._defapps_search = tk.Entry(bar, font=("微软雅黑", 9), width=14,
                                         bg=self.C["btn"], fg=self.C["text"],
                                         insertbackground=self.C["text"], relief="flat")
         self._defapps_search.pack(side="left", padx=(6, 10))
@@ -4853,10 +5181,10 @@ class MainWindow:
                            command=self._defapps_load, font=("微软雅黑", 9),
                            fg=self.C["text2"], bg=self.C["card"],
                            selectcolor=self.C["card"], activebackground=self.C["card"],
-                           highlightthickness=0).pack(side="left", padx=(0, 6))
+                           highlightthickness=0).pack(side="left", padx=(0, 4))
         self._mk_button(bar, "刷新", self._defapps_load, kind="primary").pack(side="right")
         self._mk_button(bar, "导出清单", self._defapps_export).pack(side="right", padx=(0, 8))
-        # 列表（Treeview：高效承载 1283 行）
+
         from tkinter import ttk
         tv_style = ttk.Style(self.root)
         try:
@@ -4878,9 +5206,9 @@ class MainWindow:
         tv_frame.pack(fill="both", expand=True)
         cols = ("prog", "name", "path", "status")
         self._defapps_tv = ttk.Treeview(tv_frame, columns=cols, show="headings",
-                                        style="Defapps.Treeview", height=18)
-        for cid, (txt, w) in {"prog": ("扩展名", 110), "name": ("默认程序", 230),
-                              "path": ("程序路径", 420), "status": ("状态", 110)}.items():
+                                        style="Defapps.Treeview", height=12)
+        for cid, (txt, w) in {"prog": ("扩展名", 110), "name": ("默认程序", 200),
+                              "path": ("程序路径", 380), "status": ("状态", 90)}.items():
             self._defapps_tv.heading(cid, text=txt)
             self._defapps_tv.column(cid, width=w, anchor="w", stretch=(cid != "path"))
         self._defapps_tv.tag_configure("locked", foreground="#7ee787")
@@ -4894,27 +5222,23 @@ class MainWindow:
         self._defapps_tv.bind("<<TreeviewSelect>>", self._defapps_select)
         self._defapps_tv.bind("<Double-1>", self._defapps_goto_detail)
         self._defapps_tv.bind("<MouseWheel>", self._defapps_wheel)
-        # 行操作按钮
+
         ops = tk.Frame(cb, bg=self.C["card"])
-        ops.pack(fill="x", pady=(8, 0))
+        ops.pack(fill="x", pady=(6, 0))
         self._defapps_btns = {}
-        specs = [("lockcur", "锁定为当前程序", self._defapps_lock_current, "primary"),
-                 ("lockoth", "锁定为其他程序", self._defapps_lock_other, ""),
-                 ("unlock", "解除锁定", self._defapps_unlock, "")]
-        for k, t, cmd, kind in specs:
-            b = self._mk_button(ops, t, cmd, kind=kind)
-            b.configure(state="disabled")
-            b.pack(side="left", padx=(0, 8))
-            self._defapps_btns[k] = b
-        # 「打开扩展名页」是跳转按钮：始终可用，不依赖选中行
-        b = self._mk_button(ops, "打开扩展名页", self._defapps_goto_detail, kind="")
+        b = self._mk_button(ops, "解除选中项锁定", self._defapps_unlock, kind="danger")
+        b.configure(state="disabled")
+        b.pack(side="left", padx=(0, 8))
+        self._defapps_btns["unlock"] = b
+        b = self._mk_button(ops, "扩展名详情", self._defapps_goto_detail)
         b.pack(side="left", padx=(0, 8))
         self._defapps_btns["goto"] = b
+        tk.Label(ops, text="选中行后上方「锁定为当前程序/其他程序」直接作用于该扩展名",
+                 font=("微软雅黑", 8), fg=self.C["text3"], bg=self.C["card"]).pack(side="right")
         self._defapps_row = None
         self._defapps_status = tk.Label(cb, text="加载中…", font=("微软雅黑", 9),
-                                        fg=self.C["text3"], bg=self.C["card"],
-                                        anchor="w")
-        self._defapps_status.pack(fill="x", pady=(6, 0))
+                                        fg=self.C["text3"], bg=self.C["card"], anchor="w")
+        self._defapps_status.pack(fill="x", pady=(4, 0))
         self.root.after(80, self._defapps_load)
 
     def _defapps_wheel(self, event):
@@ -4998,10 +5322,10 @@ class MainWindow:
                 rows.append((ext, name, path_short, status, tag))
             total = len(bl)
             shown = len(rows)
-            self.root.after(0, lambda: self._defapps_apply_rows(
+            self._ui_post(lambda: self._defapps_apply_rows(
                 rows, total, shown, n_lock, n_appx, n_abn))
         except Exception as e:
-            self.root.after(0, lambda e=e: self._defapps_status.config(
+            self._ui_post(lambda e=e: self._defapps_status.config(
                 text=f"加载失败: {e}", fg=self.C["error"]))
 
     def _defapps_apply_rows(self, rows, total, shown, n_lock, n_appx, n_abn):
@@ -5025,7 +5349,7 @@ class MainWindow:
                 text=f"共 {total} 个扩展名受保护，当前显示 {shown} 行；双击行可跳转扩展名页")
             self._defapps_row = None
             for k, b in self._defapps_btns.items():
-                if k != "goto":
+                if k == "unlock":
                     b.configure(state="disabled")
         except Exception as e:
             self._defapps_status.config(text=f"加载失败: {e}", fg=self.C["error"])
@@ -5043,10 +5367,19 @@ class MainWindow:
             prog = get_prog_id(ext) or ""
             locked = self.baseline_mgr.config.get("locked_defaults", {}) or {}
             self._defapps_row = (ext, prog, ext in locked)
-            self._defapps_btns["lockcur"].configure(state="normal" if prog else "disabled")
-            self._defapps_btns["lockoth"].configure(state="normal")
-            self._defapps_btns["unlock"].configure(state="normal" if ext in locked else "disabled")
-            self._defapps_btns["goto"].configure(state="normal")
+            # 选中行同步到上方输入框，上方锁定按钮直接作用于选中扩展名
+            try:
+                if hasattr(self, "_lock_ext_var"):
+                    self._lock_ext_var.set(ext)
+                    self._lock_ext_refresh_info()
+            except Exception:
+                pass
+            btn_u = self._defapps_btns.get("unlock")
+            if btn_u is not None:
+                btn_u.configure(state="normal" if ext in locked else "disabled")
+            btn_g = self._defapps_btns.get("goto")
+            if btn_g is not None:
+                btn_g.configure(state="normal")
         except Exception:
             pass
 
@@ -6885,11 +7218,7 @@ class MainWindow:
             except Exception:
                 pass
             return
-        try:
-            self.root.after(0, fn)
-            return
-        except Exception:
-            pass
+        # 子线程只入队，由主线程 _ui_pump 执行；不跨线程调用 Tk（Tcl 非线程安全）
         try:
             _q = getattr(self, "_ui_queue", None)
             if _q is None:

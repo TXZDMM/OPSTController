@@ -32,6 +32,7 @@ from privilege import *
 import privilege as _priv  # 修复(2026-11-15)：HKCU 重映射状态必须动态读取，见 privilege.hkcu_is_remapped()
 from baseline import *
 from process import *
+import autostart as _autostart
 
 def _wl_boundary(text, kw):
     """关键词在文本中是否构成整词命中（两侧为边界/分隔符，而非字母数字延续）。
@@ -2463,6 +2464,44 @@ def _progid_open_command(prog):
         return None
 
 
+    # ---------------- 自启动锁定（与扩展名保护共用基准/弹窗语义） ----------------
+    def check_autostart(self):
+        """采集当前自启动项并与配置中的自启动基准对比，返回 (current, diffs)。"""
+        auto = self.baseline.get_autostart_config()
+        base = auto.get("baseline") or {}
+        current = _autostart.snapshot_autostart()
+        diffs = _autostart.diff_autostart(base, current)
+        return current, diffs
+
+    def restore_autostart_diff(self, diff):
+        """按基准恢复一条自启动差异；返回 (ok, detail)。"""
+        ok, detail = _autostart.restore_autostart_diff(diff)
+        try:
+            log_event("AUTOSTART", f"恢复{int(diff.get('kind') == 'removed') and '已删除项' or '自启动'}",
+                      "成功" if ok else "失败",
+                      f"{diff.get('category','')} | {diff.get('name','')} | {detail}")
+        except Exception:
+            pass
+        return ok, detail
+
+    def restore_autostart_diffs(self, diffs):
+        """批量恢复并统计成功/失败，返回 (ok_count, fail_count, details)。"""
+        ok_n = fail_n = 0
+        details = []
+        for d in diffs or []:
+            ok, msg = self.restore_autostart_diff(d)
+            if ok:
+                ok_n += 1
+            else:
+                fail_n += 1
+            details.append(f"{d.get('category','')}|{d.get('name','')}: {msg}")
+        return ok_n, fail_n, details
+
+    def accept_autostart_diffs(self, diffs):
+        """用户同意自启动更改，纳入自启动基准并保存。"""
+        return self.baseline.accept_autostart_diffs(diffs)
+
+
 class _TimedAllowSet(dict):
     """带过期的"用户已同意"集合（ext -> 到期时间）。
     dict 语义保留，供原有 `in` / `add` 调用方无感替换。"""
@@ -2564,6 +2603,10 @@ class MonitorThread(threading.Thread):
         self._last_unlock_check = 0
         self._last_hunt_check = 0
         self._last_lock_stats_log = 0
+        self._last_autostart_check = 0
+        self._autostart_last_sig = None
+        self._autostart_last_sig_ts = 0.0
+        self._autostart_grace_logged = set()
         self._notify_extra_seconds = 0  # 批量篡改触发后弹窗额外时长（秒）
         self.last_cycle_ts = time.time()  # 监控周期心跳：主线程看门狗据此检测监控线程是否卡死/死亡
         # P2-6：记录“一轮全量检测”的实际耗时，避免把 POLL_INTERVAL=2s
@@ -3257,6 +3300,101 @@ class MonitorThread(threading.Thread):
                          if self.persistent_tracker.is_in_high_freq(e)]
             self.log_callback(f"[防护状态] 锁定中:{locked_count} 高频观察:{len(high_freq)} 已检测:{checked_count}", "info")
             log_event("SYSTEM", "防护状态", "统计", f"锁定={locked_count}，观察={len(high_freq)}，已检测={checked_count}")
+
+        # 自启动锁定：每 5 秒扫描一次注册表/服务/计划任务/启动文件夹
+        try:
+            if time.time() - self._last_autostart_check >= 5:
+                self._last_autostart_check = time.time()
+                self._autostart_cycle(in_grace)
+        except Exception as _ae:
+            logger.error(f"自启动检查异常: {_ae}")
+
+    def _autostart_cycle(self, in_grace=False):
+        """自启动锁定监控：与扩展名同样支持宽限期/静默恢复/弹窗确认。"""
+        cfg = self.baseline.config
+        auto = self.baseline.get_autostart_config()
+        if not auto.get("enabled", True):
+            return
+        base = auto.get("baseline") or {}
+        # 旧版本配置升级后首次运行：以当前状态初始化一次自启动基准
+        if not base:
+            changed, n = self.baseline.ensure_autostart_baseline()
+            if changed:
+                self.log_callback(f"自启动基准已建立，共 {n} 项", "success")
+            base = self.baseline.get_autostart_baseline()
+            if not base:
+                return
+        current = _autostart.snapshot_autostart()
+        diffs = _autostart.diff_autostart(base, current)
+        if not diffs:
+            self._autostart_last_sig = None
+            self._autostart_grace_logged.clear()
+            return
+        # 同一批差异在 20 秒内只派发一次弹窗/恢复，避免监控轮询重复刷屏
+        try:
+            sig = tuple((d.get("id"), d.get("kind"),
+                         json.dumps(d.get("current") and d["current"].get("snapshot"), sort_keys=True, ensure_ascii=False),
+                         json.dumps(d.get("baseline") and d["baseline"].get("snapshot"), sort_keys=True, ensure_ascii=False))
+                        for d in diffs)
+        except Exception:
+            sig = tuple((d.get("id"), d.get("kind")) for d in diffs)
+        now = time.time()
+        if sig == self._autostart_last_sig and now - self._autostart_last_sig_ts < 20:
+            return
+        self._autostart_last_sig = sig
+        self._autostart_last_sig_ts = now
+
+        if in_grace:
+            for d in diffs:
+                k = (d.get("id"), d.get("kind"))
+                if k not in self._autostart_grace_logged:
+                    self._autostart_grace_logged.add(k)
+                    self.log_callback(f"[宽限期] 自启动{d.get('kind')}: {_autostart.describe_diff(d).splitlines()[0]}",
+                                      "warn")
+            return
+        mode = cfg.get("operation_mode", "normal")
+        if mode == "paused":
+            self.log_callback(f"自启动保护已暂停，检测到 {len(diffs)} 项自启动变化但不处理", "warn")
+            return
+        show_popup = cfg.get("show_popup", True)
+        popup_paused = False
+        try:
+            if self.app is not None:
+                popup_paused = time.time() < getattr(self.app, "_popup_paused_until", 0)
+        except Exception:
+            popup_paused = False
+        if mode in ("quiet", "game", "demo", "silent") or not show_popup or popup_paused:
+            self._autostart_restore_now(diffs, "静默模式/弹窗关闭")
+            return
+        # 弹窗确认（由主窗口 UI 线程展示；超时自动恢复基准）
+        try:
+            if self.app is not None and hasattr(self.app, "_on_autostart_diffs"):
+                self.app._on_autostart_diffs(diffs)
+                return
+        except Exception as e:
+            logger.error(f"自启动弹窗派发失败: {e}")
+        self._autostart_restore_now(diffs, "无法弹窗")
+
+    def _autostart_restore_now(self, diffs, reason=""):
+        """立即恢复一批自启动差异并写防护记录。"""
+        ok_n, fail_n, details = self.engine.restore_autostart_diffs(diffs)
+        for d in diffs:
+            try:
+                changes = [{"item": f"{d.get('category','')}/{d.get('name','')}",
+                            "old": (d.get('baseline') or {}).get('value', ''),
+                            "new": (d.get('current') or {}).get('value', '')}]
+                self.app.change_history.add_record(
+                    f"自启动:{d.get('name','')}", "自启动更改", changes,
+                    "auto_blocked" if fail_n == 0 else "auto_blocked",
+                    "success" if fail_n == 0 else "partial",
+                    source={"process_name": "自启动锁定"})
+            except Exception:
+                pass
+        self.log_callback(
+            f"自启动变化 {len(diffs)} 项已按基准恢复，成功{ok_n}项，失败{fail_n}项，{reason}" +
+            (f"：{'; '.join(details[:2])}" if fail_n else ""),
+            "success" if fail_n == 0 else "error")
+        return ok_n, fail_n, details
 
     def _deep_scan_cycle(self):
         """深层扫描周期"""
